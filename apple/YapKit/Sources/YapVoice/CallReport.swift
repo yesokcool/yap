@@ -10,6 +10,10 @@ public struct CallReport: Codable, Sendable, Equatable {
         /// Seconds since we joined.
         public var at: TimeInterval
         public var text: String
+        /// A regular reading (each person's line every minute), not something
+        /// that happened: the first to go when the timeline is full. Nil
+        /// otherwise, and in reports kept by older versions.
+        public var routine: Bool?
     }
 
     /// One person who was in the call with us (by account: a reconnect's new session is the same person).
@@ -55,7 +59,11 @@ public struct CallReport: Codable, Sendable, Equatable {
         }
     }
 
-    /// At most this many timeline lines (the oldest go first; the summary never does).
+    /// At most this many timeline lines. Full, the oldest regular readings go
+    /// first, so what happened stays (2026-12-05: a 4 h 46 call's report had
+    /// lost its first 1 h 41, sound losses and all, to lines that said
+    /// nothing); only when none are left do the oldest lines go. The summary
+    /// never does.
     public static let maxLines = 2000
     /// At most this many 2 s readings per series (~5½ hours).
     static let maxReadings = 10_000
@@ -75,7 +83,10 @@ public struct CallReport: Codable, Sendable, Equatable {
     public var audio: String?
     public var people: [Person] = []
     public var timeline: [Line] = []
+    /// Lines about what happened that had to go (the oldest).
     public var droppedLines = 0
+    /// Regular readings that went to make room (nil: none, or an older version's report).
+    public var droppedReadings: Int?
 
     public init(started: Date, app: String, device: String, channel: String, settings: [String], audio: String?) {
         self.started = started
@@ -89,12 +100,17 @@ public struct CallReport: Codable, Sendable, Equatable {
 
     // MARK: Taking notes
 
-    public mutating func add(_ text: String, at: TimeInterval) {
-        timeline.append(Line(at: max(0, at), text: Self.scrub(text)))
-        if timeline.count > Self.maxLines {
-            let extra = timeline.count - Self.maxLines
-            timeline.removeFirst(extra)
-            droppedLines += extra
+    /// `routine`: a regular reading, not something that happened.
+    public mutating func add(_ text: String, at: TimeInterval, routine: Bool = false) {
+        timeline.append(Line(at: max(0, at), text: Self.scrub(text), routine: routine ? true : nil))
+        while timeline.count > Self.maxLines {
+            if let reading = timeline.firstIndex(where: { $0.routine == true }) {
+                timeline.remove(at: reading)
+                droppedReadings = (droppedReadings ?? 0) + 1
+            } else {
+                timeline.removeFirst()
+                droppedLines += 1
+            }
         }
     }
 
@@ -143,6 +159,9 @@ public struct CallReport: Codable, Sendable, Equatable {
 
         out.append("")
         out.append("Timeline")
+        if let droppedReadings, droppedReadings > 0 {
+            out.append("(\(droppedReadings) of the oldest per-minute readings left out to make room: everything that happened is here)")
+        }
         if droppedLines > 0 { out.append("(\(droppedLines) earlier lines left out: only the last \(Self.maxLines) are kept)") }
         out += timeline.map { "\(Self.stamp($0.at)) \($0.text)" }
         // Belt and braces: whatever slipped into free text, no addresses leave.
@@ -223,6 +242,25 @@ public struct CallReport: Codable, Sendable, Equatable {
         let total = max(0, Int(seconds.rounded(.down)))
         let h = total / 3600, m = (total % 3600) / 60, s = total % 60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+    }
+
+    /// One line for Settings' list of earlier calls: "Gaming · Sat 15:47 · 4:51",
+    /// and how it ended when it wasn't you leaving ("· Yap lost the mic and speaker…").
+    public func label(calendar: Calendar = .current, timeZone: TimeZone = .current) -> String {
+        var calendar = calendar
+        calendar.timeZone = timeZone
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "EEE HH:mm"
+        var parts = [channel, formatter.string(from: started), Self.duration((ended ?? updated).timeIntervalSince(started))]
+        if ended == nil {
+            parts.append("unfinished")
+        } else if let endReason, endReason != "You left." {
+            parts.append(endReason)
+        }
+        return parts.joined(separator: " · ")
     }
 
     static func startText(_ date: Date, calendar: Calendar, timeZone: TimeZone) -> String {

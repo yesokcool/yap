@@ -94,6 +94,36 @@ struct CallReportTests {
         #expect(text.contains("Ended: You left."))
     }
 
+    /// 2026-12-05: a friend's RED showed in some 2 s readings and not in
+    /// others, and "sound red+opus out, opus in" / "…red+opus in" took 900 of
+    /// the report's 2000 lines; the call's first 1 h 41 fell off the top.
+    @Test func aConnectionThatSentRedStaysOne() throws {
+        let clock = Clock()
+        let notes = CallNotes(store: nil)
+        notes.now = { clock.now }
+        notes.begin(Self.report(at: clock.now))
+        var received = 0, copies = 0
+        func read(sid: String, red: Bool) {
+            clock.advance(2)
+            received += 100
+            copies += red ? 96 : 10
+            let stats = PeerStats.read(Self.rows(received: received, lost: 0, discarded: copies, bytesIn: Double(received) * 320,
+                                                 bytesOut: Double(received) * 320, samples: Double(received) * 960), sid: sid, voiceMid: "0")
+            notes.stats([CallNotes.Reading(uid: "u-ana", name: "Ana", connected: true, stats: stats)])
+        }
+        // Their copies arrive, then not for a few seconds, over and over.
+        for round in 0..<40 { read(sid: "s-ana", red: round % 3 != 2) }
+        func soundLines() throws -> [String] {
+            try #require(notes.report).timeline.map(\.text).filter { $0.hasPrefix("Ana: sound") }
+        }
+        #expect(try soundLines() == ["Ana: sound opus out, red+opus in"], "said once")
+        #expect(try #require(notes.text(live: true)).contains("Codec: opus out, red+opus in"))
+        // They come back on another connection, from an app without RED: that's said.
+        (received, copies) = (0, 0)
+        for _ in 0..<5 { read(sid: "s-ana-2", red: false) }
+        #expect(try soundLines() == ["Ana: sound opus out, red+opus in", "Ana: sound opus out, opus in"])
+    }
+
     @Test func timelineKeepsTheLast2000() throws {
         let clock = Clock()
         let notes = CallNotes(store: nil)
@@ -113,6 +143,39 @@ struct CallReportTests {
         #expect(text.contains("People\nAna\n  Connection: never connected"), "the summary never goes")
         #expect(text.contains("+35:00 line 2100"))
         #expect(text.contains("Ended: not yet (copied during the call)"))
+    }
+
+    /// 2026-12-05: the report of a 4 h 46 call had lost its first 1 h 41,
+    /// where most of the sound losses were. Full, the per-minute readings
+    /// make room first, the oldest ones; what happened stays.
+    @Test func whatHappenedOutlivesTheReadings() throws {
+        var report = Self.report(at: Date(timeIntervalSince1970: 1_780_000_000))
+        report.add("The audio unit wouldn't start: error 2003329396 'what'", at: 5)
+        for minute in 1...1_500 {
+            report.add("Ana: rtt 38 ms, lost 0 %, patched 0 %, 128 kbps in, 128 out", at: Double(minute) * 60, routine: true)
+            report.add("something happened in minute \(minute)", at: Double(minute) * 60 + 1)
+        }
+        #expect(report.timeline.count == CallReport.maxLines)
+        #expect(report.droppedLines == 0, "nothing that happened is gone")
+        #expect(report.droppedReadings == 1_001)
+        #expect(report.timeline.first?.text == "The audio unit wouldn't start: error 2003329396 'what'")
+        #expect(report.timeline.filter { $0.routine != true }.count == 1_501)
+        let readings = report.timeline.filter { $0.routine == true }
+        #expect(readings.count == 499)
+        #expect(readings.first?.at == TimeInterval(1_002 * 60), "the newest readings are the ones kept")
+        let text = report.text(live: true)
+        #expect(text.contains("(1001 of the oldest per-minute readings left out to make room: everything that happened is here)"))
+        #expect(!text.contains("earlier lines left out"))
+        // Only when no reading is left do the oldest lines go.
+        for i in 1...600 { report.add("more \(i)", at: 100_000 + Double(i)) }
+        #expect(report.timeline.count == CallReport.maxLines)
+        #expect(report.timeline.allSatisfy { $0.routine != true })
+        #expect(report.droppedReadings == 1_500)
+        #expect(report.droppedLines == 101)
+        // A report kept by an older version (no such fields) still reads.
+        let old = #"{"started":0,"updated":0,"app":"a","device":"d","channel":"c","settings":[],"people":[],"timeline":[{"at":1,"text":"x"}],"droppedLines":3}"#
+        let decoded = try JSONDecoder().decode(CallReport.self, from: Data(old.utf8))
+        #expect(decoded.timeline.first?.routine == nil && decoded.droppedReadings == nil && decoded.droppedLines == 3)
     }
 
     @Test func stampsPercentsAndScrubbing() {
@@ -148,6 +211,18 @@ struct CallReportTests {
         #expect(text.contains("RED rebuilt: no copies arrived"))
     }
 
+    @Test func earlierCallLabels() {
+        let utc = TimeZone(identifier: "UTC")!
+        var report = Self.report(at: Date(timeIntervalSince1970: 1_795_274_400)) // Sat 21 Nov 2026, 15:20 UTC
+        report.updated = report.started.addingTimeInterval(48)
+        #expect(report.label(timeZone: utc) == "\(report.channel) · Sat 15:20 · 0:48 · unfinished")
+        report.ended = report.started.addingTimeInterval(291)
+        report.endReason = "You left."
+        #expect(report.label(timeZone: utc) == "\(report.channel) · Sat 15:20 · 4:51", "leaving yourself isn't news")
+        report.endReason = "Yap lost the mic and speaker and couldn't get them back."
+        #expect(report.label(timeZone: utc).hasSuffix(" · 4:51 · Yap lost the mic and speaker and couldn't get them back."))
+    }
+
     @Test func storeKeepsTheLastThree() throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "yap-call-reports-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -166,6 +241,8 @@ struct CallReportTests {
         let text = try #require(notes.text(live: false))
         #expect(text.contains("call 4"))
         #expect(text.contains("Ended: unknown. Yap stopped taking notes at +00:00"))
+        // Settings' Earlier calls: the two before it, newest first.
+        #expect(notes.earlierReports().map { $0.timeline.first?.text } == ["call 3", "call 2"])
         #expect(!CallNotes(store: CallReportStore(directory: directory.appending(path: "empty"))).hasReport, "No call yet.")
     }
 }

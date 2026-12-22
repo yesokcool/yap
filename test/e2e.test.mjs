@@ -2990,19 +2990,18 @@ await test('OBS link: a listen-only page joins the call and receives audio', asy
   const voiceTab = await a.evaluate(() => [...document.querySelectorAll('#settings-tabs [data-tab]')].find((b) => b.textContent === 'Voice')?.dataset.tab);
   await a.click(`#settings-tabs [data-tab="${voiceTab}"]`);
   await a.click('#voice-advanced > summary'); // OBS lives under Advanced
-  await a.selectOption('#obs-channel', 'lounge');
   await a.click('[data-action="create-obs"]');
   await a.waitForSelector('#obs-made:not([hidden])', { timeout: 5000 });
   // "Only one person" and "Sound only" are plain options that shape the link.
   await a.selectOption('#obs-only', 'Ben');
   await a.check('#obs-sound-only');
-  assert.match(await a.inputValue('#obs-link'), /\/obs#listen=[^&]+&channel=lounge&only=Ben&overlay=0$/, 'no invite key in an OBS link');
+  assert.match(await a.inputValue('#obs-link'), /\/obs#listen=[^&]+&only=Ben&overlay=0$/, 'no invite key in an OBS link');
   await a.selectOption('#obs-only', ' others');
-  assert.match(await a.inputValue('#obs-link'), /\/obs#listen=[^&]+&channel=lounge&others=1&overlay=0$/, 'everyone but you');
+  assert.match(await a.inputValue('#obs-link'), /\/obs#listen=[^&]+&others=1&overlay=0$/, 'everyone but you');
   await a.selectOption('#obs-only', '');
   await a.uncheck('#obs-sound-only');
   const link = await a.inputValue('#obs-link');
-  assert.match(link, /\/obs#listen=[^&]+&channel=lounge$/, 'everyone, you too: the default');
+  assert.match(link, /\/obs#listen=[^&]+$/, 'everyone, you too, wherever you are: the default');
   await a.keyboard.press('Escape');
   const obs = await a.context().newPage();
   await obs.addInitScript(() => {
@@ -3162,7 +3161,7 @@ await test('OBS link: a listen-only page joins the call and receives audio', asy
     assert.equal(await obs.evaluate(() => yapObs.state.inCall), true, 'still listening');
     await b.locator('#voice-channels').screenshot({ path: path.join(OUT, 'MW2-after.png') });
     // Then (the test server's TEST_OBS_GRACE, not 5 minutes) the server takes it out: Paused, and the row goes.
-    await obs.waitForFunction(() => !yapObs.state.inCall && document.querySelector('#note').textContent === 'Paused: waiting for Ada to join Lounge.', null, { timeout: 20000 });
+    await obs.waitForFunction(() => !yapObs.state.inCall && document.querySelector('#note').textContent === 'Paused: waiting for Ada to join a voice channel.', null, { timeout: 20000 });
     assert.deepEqual(await keepAlive(), { on: false, playing: false }, 'Paused: no keep-alive (OBS may stop capturing)');
     await obs.screenshot({ path: path.join(OUT, 'MW2-obs-paused.png') });
     await b.waitForSelector(row, { state: 'detached', timeout: 5000 });
@@ -3172,6 +3171,53 @@ await test('OBS link: a listen-only page joins the call and receives audio', asy
     assert.equal(await obs.isHidden('#note'), true, 'not paused any more');
   } finally {
     await obs.close();
+  }
+  // Ada is back in the call with Ben for the tests after this one.
+  await a.waitForFunction(() => yap.state.voiceChannel === 'lounge' && [...yap.voice.peers.values()].some((p) => p.pc.connectionState === 'connected'), null, { timeout: 15000 });
+});
+
+await test('OBS link follows its account: it plays whichever voice channel Ada is in, an old link naming one channel too', async () => {
+  await a.click('[data-action="open-settings"]');
+  const voiceTab = await a.evaluate(() => [...document.querySelectorAll('#settings-tabs [data-tab]')].find((b) => b.textContent === 'Voice')?.dataset.tab);
+  await a.click(`#settings-tabs [data-tab="${voiceTab}"]`);
+  await a.click('#voice-advanced > summary');
+  await a.click('[data-action="create-obs"]');
+  await a.waitForSelector('#obs-made:not([hidden])', { timeout: 5000 });
+  const link = await a.inputValue('#obs-link');
+  assert.match(link, /\/obs#listen=[^&]+$/, 'no channel in it');
+  await a.keyboard.press('Escape');
+  const adaSid = await a.evaluate(() => yap.state.sid);
+  const benSid = await b.evaluate(() => yap.state.sid);
+  const obs = await a.context().newPage();
+  /** The OBS page is in `channel`, connected to exactly these people. */
+  const playing = (channel, sids) => obs.waitForFunction(({ channel, sids }) => yapObs.state.inCall && yapObs.channelId === channel
+    && [...yapObs.voice.peers.keys()].sort().join() === [...sids].sort().join()
+    && [...yapObs.voice.peers.values()].every((p) => p.pc.connectionState === 'connected'), { channel, sids }, { timeout: 15000 });
+  try {
+    // A link made before 2026-11-21 names a channel: it's ignored (they all follow now). Start it from Gaming.
+    await a.click('button.channel.voice:has-text("Gaming")');
+    await obs.goto(`${link}&channel=lounge`);
+    await obs.click('#start');
+    await playing('gaming', [adaSid]);
+    await a.click('button.channel.voice:has-text("Lounge")');
+    await playing('lounge', [adaSid, benSid]);
+    // Ada moves to Gaming (Ben stays in Lounge): her link goes with her, and plays only her there.
+    await a.click('button.channel.voice:has-text("Gaming")');
+    await playing('gaming', [adaSid]);
+    // Lounge doesn't keep a greyed "Ada's OBS is still listening" behind her.
+    await b.waitForSelector('#voice-channels .voice-member.obs-listening', { state: 'detached', timeout: 5000 });
+    // And back: Lounge again, Ben too.
+    await a.click('button.channel.voice:has-text("Lounge")');
+    await playing('lounge', [adaSid, benSid]);
+    assert.equal(await obs.isHidden('#note'), true, 'never paused on the way');
+    // Ada leaves voice altogether: it stays where it was for the grace time, then waits for her to join any channel.
+    await a.click('[data-action="leave-voice"]');
+    await obs.waitForFunction(() => !yapObs.state.inCall && document.querySelector('#note').textContent === 'Paused: waiting for Ada to join a voice channel.', null, { timeout: 20000 });
+    await a.click('button.channel.voice:has-text("Gaming")');
+    await playing('gaming', [adaSid]);
+  } finally {
+    await obs.close();
+    await a.click('button.channel.voice:has-text("Lounge")').catch(() => {});
   }
   // Ada is back in the call with Ben for the tests after this one.
   await a.waitForFunction(() => yap.state.voiceChannel === 'lounge' && [...yap.voice.peers.values()].some((p) => p.pc.connectionState === 'connected'), null, { timeout: 15000 });

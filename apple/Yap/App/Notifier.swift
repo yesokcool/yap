@@ -70,6 +70,7 @@ final class Notifier {
     /// ahead and pushed back while Yap runs (a stopped app can't say anything).
     nonisolated static let callNoteId = "yap-call-note"
     nonisolated static let callEndedId = "yap-call-ended"
+    nonisolated static let soundLostId = "yap-call-sound"
     nonisolated static let rejoinKey = "yapRejoin"
     /// A mention's channel and message (a tap opens them).
     nonisolated static let channelKey = "yapChannel"
@@ -84,6 +85,25 @@ final class Notifier {
         content.threadIdentifier = "yap-call"
         if reason.canRejoin { content.userInfo = [rejoinKey: channelId] }
         return content
+    }
+
+    /// "Yap lost your mic and speaker": still in the call; a tap opens Yap, which starts the sound again.
+    nonisolated static func soundLostContent(channel: String, quiet: Bool) -> UNMutableNotificationContent {
+        let content = UNMutableNotificationContent()
+        content.title = "Yap lost your mic and speaker"
+        content.body = "You're still in \(channel). Tap to get them back."
+        content.sound = quiet ? nil : .default
+        content.threadIdentifier = "yap-call"
+        return content
+    }
+
+    func postSoundLost(_ content: UNMutableNotificationContent) {
+        let request = UNNotificationRequest(identifier: Self.soundLostId, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { _ in }
+    }
+
+    func clearSoundLost() {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [Self.soundLostId])
     }
 
     func armCallNote(_ content: UNMutableNotificationContent, after seconds: TimeInterval) {
@@ -105,7 +125,7 @@ final class Notifier {
 
     /// Back in a call: "You left …" notes are old news.
     func clearCallNotes() {
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [Self.callNoteId, Self.callEndedId])
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [Self.callNoteId, Self.callEndedId, Self.soundLostId])
     }
 }
 

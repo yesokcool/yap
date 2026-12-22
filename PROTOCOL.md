@@ -237,7 +237,7 @@ with no password gets a temporary one through `member.resetPin`.
 | `modlog` | | → `modlog` (last 200: who did what to whom; never message text). |
 | `push.subscribe` / `push.unsubscribe` | `endpoint, keys {p256dh, auth}` / `endpoint` | Browser pushes (Web Push, `/sw.js`). The server encrypts per RFC 8291 and signs with VAPID (`VAPID_PRIVATE_JWK` secret; public key in `/api/config` as `push.publicKey`). Pushes follow your push mode (subscribing a new browser with it off turns on pings & mentions; sending the same subscription again leaves the mode alone) and go to ntfy and every browser you subscribed; 404/410 from a push service forgets that browser. A browser push's payload is JSON `{title, body, tag, channelId?, messageId?}`: the ids are there when it's about a message (an @mention, a reply, `all` mode), and tapping it opens that message (`/sw.js` asks an open tab to jump, or opens `/#channel=<id>&message=<id>`). For those pushes, ntfy's click link is that same address. |
 | `device.handoff` | | A one-time sign-in pass (5 min; 15 before 2026-10-24) → `device.handoff {token}`. Hello with it as `token`: it's spent and `ready` carries a new lasting token for that device. Used by Add to Home Screen (`/#key=&handoff=&name=`), since home-screen apps don't share Safari's storage, and by the native apps whenever they open the web app (Draw, Space, Watch…: `/#key=&place=&handoff=&name=`; in-app pages add `&embed=1`, which hides the web's own sidebar and header for that tab). A pass that arrives while the browser still has a token is kept and used if that token turns out to be signed out. The web app asks **"Signed in as <name>. Is that you?"** (from `ready`, never the link's `name`) when a link opened in a plain browser tab signs it in to an account it wasn't on: anyone can post a link with their own pass, and what you then wrote would go to their account. "Not me" signs out again. Home Screen apps and `&embed=1` pages don't ask. Limited to 5 at once, then one per 20 s; a refusal comes back as `error {re: 'device.handoff'}`. |
-| `obs.create` / `obs.revoke` | | A listen-only device token for an OBS Browser Source (`/obs#listen=&channel=[&only=Name \| &others=1][&overlay=0]`: everyone in the call, the link's own account too, from whichever device it's on; just one person; or everyone but its own account. No invite key since 2026-10-24: the token alone opens a socket, *Resetting the main link*, and `/api/ice`; older links carry `key=`, which still works) → `obs.created {token}` / turn all of yours off → `obs.revoked {count}` (their sockets close). A listen-only session may only send `hello`, `voice.join/leave/state` (always muted) and `signal`; it carries `client: "obs"` (apps don't list it in the channel or chime for it) and never gets the main key. Since 2026-11-09 it is only ever sent `ready`, `user`, `session.join`/`session.leave`, `voice`, `signal` and `error` (no chat, typing, pings or settings), and its `ready` has `notify` off with no topic and empty `emojis`, `links`, `sounds` and `hangs`. |
+| `obs.create` / `obs.revoke` | | A listen-only device token for an OBS Browser Source (`/obs#listen=[&only=Name \| &others=1][&overlay=0]`: it follows its account to whichever voice channel it's in (since 2026-11-21; an older link's `&channel=` is ignored); everyone in the call, the link's own account too, from whichever device it's on; just one person; or everyone but its own account. No invite key since 2026-10-24: the token alone opens a socket, *Resetting the main link*, and `/api/ice`; older links carry `key=`, which still works) → `obs.created {token}` / turn all of yours off → `obs.revoked {count}` (their sockets close). A listen-only session may only send `hello`, `voice.join/leave/state` (always muted) and `signal`; it carries `client: "obs"` (apps don't list it in the channel or chime for it) and never gets the main key. Since 2026-11-09 it is only ever sent `ready`, `user`, `session.join`/`session.leave`, `voice`, `signal` and `error` (no chat, typing, pings or settings), and its `ready` has `notify` off with no topic and empty `emojis`, `links`, `sounds` and `hangs`. |
 | `stats` | | Owner/mods: → `stats {chatBytes, mediaBytes, limitBytes}`. |
 | `edit` | `id, body` | Your own messages only (mods can delete but not edit). Earlier versions are kept in `message_edits` until the message is deleted. Empty body → `empty` unless the message has a GIF or a picture. |
 | `typing` | `channelId` | Send at most every ~3.5 s while the user types. Display for ~6 s. |
@@ -1143,7 +1143,7 @@ sounded off can be looked into afterwards. **Copy call report** (in the call's
 on the clipboard as plain text; the toast says "Call report copied." It
 never leaves the device by itself and holds no IP addresses, no message text
 and no keys. Kept after you leave: the web in `localStorage` (the last one),
-the apps in their own data folder (the last three). Contents, in this order:
+the apps in their own data folder (the last three; the iPhone/Mac app's Settings › Voice › **Earlier calls** copies the two before the last, so a call that went wrong can still be sent after joining another). Contents, in this order:
 1. **Header:** `Yap call report`; the app, its version and build; OS and
    device; the channel's name; when the call started (local time) and how long
    it lasted; your settings (quality, and the channel's if set; input mode:
@@ -1179,7 +1179,15 @@ it left: the server refuses its `voice.join` otherwise (`not_in_voice`,
 it out (`voice { sid, channelId: null }`, no `lost`, then `session.leave`); a
 reconnecting OBS page may rejoin within the 5 minutes, and the account coming
 back cancels them (test servers: `TEST_OBS_GRACE`, seconds). The OBS page watches `voice` events
-and joins again as soon as its account is back in that channel. What clients
+and joins again as soon as its account is back. Every OBS link **follows its
+account** (2026-11-21, maintainer: "it should always be for every channel";
+`&channel=` in older links is ignored): it joins the channel its account is
+in, moves when the account moves (an ordinary `voice.join` of the new
+channel, which the server allows because the account is there), and when the
+account leaves voice it stays for the 5 minutes, then waits for the account
+to join any voice channel ("Paused: waiting for <name> to join a voice
+channel."). Nothing changes on the server; with the account in two channels
+from two devices, the last one it moved to wins. What clients
 show: while the account is in the call, nothing (the OBS link is invisible,
 no chimes); while only the OBS link is there, the account's name in that
 channel **greyed out** (an in-between state, not a call member: no volume, no

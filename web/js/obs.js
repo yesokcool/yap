@@ -1,8 +1,11 @@
 /*
- * OBS voice output: a Browser Source that joins a voice channel listen-only
- * and plays it, with an optional overlay of who's talking. The link comes
- * from Settings › Voice › Advanced › Stream to OBS:
- *   /obs#listen=<listen-only token>&channel=<voice channel id>
+ * OBS voice output: a Browser Source that joins, listen-only, whichever voice
+ * channel its account is in and plays it, with an optional overlay of who's
+ * talking. The link comes from Settings › Voice › Advanced › Stream to OBS:
+ *   /obs#listen=<listen-only token>
+ *        [&channel=<id>]  links made before 2026-11-21 name one channel; it's ignored now:
+ *                         every link follows its account (maintainer: "it should always be
+ *                         for every channel")
  *        [&only=<name>]   play just one person (one source per person)
  *        [&others=1]      everyone but its own account (your own mic already goes into OBS)
  *        [&key=<invite key>]  links made before 2026-10-24 carry the main invite key; it's not
@@ -15,8 +18,9 @@
  * of the channel list and its chimes (2026-10-11). It listens only while its
  * account is in the channel, or for 5 minutes after it left (the server
  * enforces that too: PROTOCOL.md › Voice › OBS links in a call): otherwise
- * it says "Paused: waiting for <name> to join <channel>." and joins again by
- * itself as soon as its account is back.
+ * it says "Paused: waiting for <name> to join a voice channel." and joins
+ * again by itself as soon as its account is in one. When its account moves to
+ * another channel, it moves too, at once (leave + join, like anyone switching).
  *
  * It plays the call the way VDO.Ninja's OBS view does (VDO.Ninja is
  * AGPL-3.0-only; source: https://github.com/steveseguin/vdo.ninja, read at commit
@@ -54,7 +58,8 @@ import { keyProtocols, socketUrl } from './settings.js';
 const params = new URLSearchParams(location.hash.slice(1));
 const key = params.get('key') ?? '';
 const token = params.get('listen') ?? '';
-const channelId = params.get('channel') ?? '';
+/** The voice channel it plays (or would): wherever its account last went ('' before it knows). */
+let channelId = '';
 const only = (params.get('only') ?? '').toLowerCase();
 const others = params.get('others') === '1';
 const overlay = params.get('overlay') !== '0';
@@ -69,7 +74,7 @@ const voice = new Voice({
 });
 // Like the app: the key in the subprotocol, or in the address when it has characters a subprotocol can't carry.
 const conn = new Connection(socketUrl(key), keyProtocols(key));
-globalThis.yapObs = { state, voice };
+globalThis.yapObs = { state, voice, get channelId() { return channelId; } };
 
 function note(text) {
   $('note').hidden = !text;
@@ -187,7 +192,23 @@ function pause() {
   state.paused = true;
   keeper.set(false);
   const name = state.users.get(state.uid)?.name ?? 'your account';
-  note(`Paused: waiting for ${name} to join ${state.channels.get(channelId)?.name ?? 'the voice channel'}.`);
+  note(`Paused: waiting for ${name} to join a voice channel.`);
+}
+
+/** The voice channel its account is in (not through an OBS link), or null. */
+const accountChannel = () => [...state.sessions.values()].find((s) => s.uid === state.uid && s.client !== 'obs' && s.voice?.channelId)?.voice.channelId ?? null;
+
+/** Its account went to `to`: go with it (the server lets it in: its account is there). */
+function moveTo(to) {
+  channelId = to;
+  if (state.inCall) {
+    // Leaving first, here: the server's own leave (channelId null) then isn't read as "taken out".
+    state.inCall = false;
+    voice.hangupAll();
+  }
+  state.paused = false;
+  note('');
+  join().catch((err) => note(`Couldn't join voice: ${err.message}`));
 }
 
 /** Someone with a voice to play: not another OBS link (one per person on a stream: they'd only connect to each other for silence). */
@@ -241,8 +262,11 @@ function handle(msg) {
       state.sessions = new Map(msg.sessions.map((s) => [s.sid, s]));
       state.channels = new Map(msg.channels.map((c) => [c.id, c]));
       note('');
-      // (Even when its account isn't there: it may have left a moment ago, and the server says.)
-      join().catch((err) => note(`Couldn't join voice: ${err.message}`));
+      // Where its account is; after a reconnect, else where it was (its account may have left a
+      // moment ago: the server says whether the 5 minutes still let it in).
+      channelId = accountChannel() ?? channelId;
+      if (!channelId) pause(); // its account is in no voice channel: wait for one
+      else join().catch((err) => note(`Couldn't join voice: ${err.message}`));
       return render();
     case 'user':
       state.users.set(msg.user.id, msg.user);
@@ -272,6 +296,11 @@ function handle(msg) {
         }
       } else if (prev === channelId && msg.channelId !== channelId) {
         voice.drop(msg.sid);
+      }
+      // Its account went to another channel (or joined one while this waited): go too.
+      if (msg.sid !== state.sid && msg.channelId && msg.channelId !== channelId && s?.uid === state.uid && s.client !== 'obs') {
+        moveTo(msg.channelId);
+        return render();
       }
       // Its account is back: listen again, at once.
       if (!state.inCall && state.paused && msg.channelId === channelId && accountIn()) join().catch((err) => note(`Couldn't join voice: ${err.message}`));
@@ -314,8 +343,8 @@ conn.addEventListener('close', () => {
   voice.hangupAll();
 });
 
-if (!token || !channelId) {
-  note('This link is missing its token or channel. Copy it again from Yap › Settings › Voice › Advanced › Stream to OBS.');
+if (!token) {
+  note('This link is missing its token. Copy it again from Yap › Settings › Voice › Advanced › Stream to OBS.');
 } else if (globalThis.obsstudio) {
   conn.connect(); // OBS plays audio without a click
 } else {

@@ -371,6 +371,12 @@ final class AppModel {
         client.notice = YapClient.Notice(text: CallReportWords.copied)
     }
 
+    /// Settings › Voice › Earlier calls: one of the calls kept before the last.
+    func copyCallReport(_ report: CallReport) {
+        copyToPasteboard(report.text())
+        client.notice = YapClient.Notice(text: CallReportWords.copied)
+    }
+
     /// Quitting: a goodbye to the call, so nobody keeps it waiting for us.
     func willTerminate() {
         // (The call's record stays: the next launch offers it back.)

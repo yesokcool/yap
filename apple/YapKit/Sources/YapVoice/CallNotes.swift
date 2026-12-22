@@ -22,6 +22,8 @@ public final class CallNotes {
 
     /// The last 2 s reading per session (counters are per connection; a new one starts from zero).
     @ObservationIgnored private var last: [String: (at: Date, stats: PeerStats)] = [:]
+    /// Connections (by sid) that have sent us RED in this call.
+    @ObservationIgnored private var redFrom: Set<String> = []
     /// Per person, since their last line in the timeline.
     @ObservationIgnored private var interval: [String: Interval] = [:]
     @ObservationIgnored private var nextSummary: TimeInterval = CallNotes.firstSummaries
@@ -62,6 +64,7 @@ public final class CallNotes {
         report = fresh
         if !hasReport { hasReport = true }
         last = [:]
+        redFrom = []
         interval = [:]
         nextSummary = Self.firstSummaries
         save(force: true)
@@ -98,6 +101,14 @@ public final class CallNotes {
         if live, isTaking { return report?.text(now: now(), live: true) }
         if let report, report.ended != nil { return report.text() }
         return (store?.latest() ?? report)?.text()
+    }
+
+    /// The other calls kept on this device (up to two, newest first): Copy
+    /// last call report copies the call you're in or the latest; these are
+    /// the ones before it, so a call that went wrong can still be sent after
+    /// you've joined again (2026-11-21).
+    public func earlierReports() -> [CallReport] {
+        Array((store?.all() ?? []).dropFirst())
     }
 
     // MARK: People
@@ -238,8 +249,13 @@ public final class CallNotes {
                 let connection = Self.connection(local: s.localCandidateType, remote: s.remoteCandidateType)
                 let codecOut = s.sendsRed ? "red+opus" : "opus"
                 // libwebrtc names the codec inside either way; RED shows as a copy of
-                // (nearly) every packet arriving and going unused.
-                let codecIn = received >= 20 ? (Double(copies) >= 0.5 * Double(received) ? "red+opus" : "opus") : p.codecIn
+                // (nearly) every packet arriving and going unused. Not in every
+                // 2 s, though: a connection that has sent RED is a RED connection
+                // (2026-12-05: a friend's line flipped to "opus in" and back every
+                // few seconds, 900 of a report's 2000 lines, and the first 1 h 41
+                // of the call fell off the top).
+                if received >= 20, Double(copies) >= 0.5 * Double(received) { redFrom.insert(s.sid) }
+                let codecIn = redFrom.contains(s.sid) ? "red+opus" : (received >= 20 ? "opus" : p.codecIn)
                 if let connection, connection != p.connection {
                     r.add("\(reading.name): \(p.connection == nil ? "" : "now ")\(connection)", at: at.timeIntervalSince(r.started))
                     p.connection = connection
@@ -281,7 +297,7 @@ public final class CallNotes {
             if span.seconds > 0 {
                 parts.append("\(Int((span.bytesIn * 8 / 1000 / span.seconds).rounded())) kbps in, \(Int((span.bytesOut * 8 / 1000 / span.seconds).rounded())) out")
             }
-            r.add("\(person.name): " + parts.joined(separator: ", "), at: at)
+            r.add("\(person.name): " + parts.joined(separator: ", "), at: at, routine: true)
         }
         interval = [:]
         report = r

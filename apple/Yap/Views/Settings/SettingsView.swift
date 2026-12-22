@@ -307,6 +307,14 @@ struct CallReportGroup98: View {
                         .foregroundStyle(Theme.hint)
                 }
             }
+            let earlier = model.voice.notes.earlierReports()
+            if !earlier.isEmpty {
+                Dropdown98(title: CallReportWords.earlier, accessibility: CallReportWords.earlier) {
+                    ForEach(earlier, id: \.started) { report in
+                        Button(report.label()) { model.copyCallReport(report) }
+                    }
+                }
+            }
             Text(CallReportWords.note)
                 .font(Theme.small)
                 .foregroundStyle(Theme.hint)

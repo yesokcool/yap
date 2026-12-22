@@ -1051,7 +1051,7 @@ function onClick(e) {
         .then((yes) => yes && conn?.send({ t: 'link.remove', id }));
     }
     case 'create-obs':
-      if (!$('obs-channel').value) return toast('Make a voice channel first.');
+      if (![...state.channels.values()].some((c) => c.kind === 'voice')) return toast('Make a voice channel first.');
       return conn?.send({ t: 'obs.create' });
     case 'copy-link': {
       const here = hereLink();

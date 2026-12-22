@@ -46,6 +46,8 @@ final class CallWatch {
 
     func scene(active: Bool) {
         guard Self.enabled else { return }
+        // (In the call report: whether Yap was on screen when the sound went.)
+        if rules.inCall, active != rules.active { model.voice.notes.note(active ? "Yap on screen" : "Yap off screen") }
         apply(rules.scene(active: active, at: now))
         if active, let pendingNotice {
             self.pendingNotice = nil
@@ -113,6 +115,13 @@ final class CallWatch {
                 letSleep()
             case let .leave(reason, notify):
                 leave(reason, notify: notify)
+            case .soundLostNote:
+                guard let channelId else { break }
+                let name = model.client.channelsById[channelId]?.name ?? "the call"
+                model.notifier.postSoundLost(Notifier.soundLostContent(channel: name, quiet: model.client.quietHolds(mention: false)))
+                model.voice.notes.note("Told you: Yap lost the mic and speaker (tap to get them back)")
+            case .clearSoundNote:
+                model.notifier.clearSoundLost()
             }
         }
         updateTicking()

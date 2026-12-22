@@ -20,7 +20,7 @@ app and a native macOS app from the same code. The wire protocol is
 | `Yap/Views/`, `Yap/Components/` | The screens and their **Windows 98** building blocks (`Views/Voice/TalkCues98`: the tooltip, the warning line and the volume badge round 10 added). |
 | `YapKit/` | Local Swift package, everything that isn't a view. |
 | `YapKit/Sources/YapCore` | Protocol models and frames, `YapConnection` (WebSocket + heartbeat + backoff + network changes), `SendLine` (sends the server turns away), `YapClient` (identity and all the state screens read; `YapClient+Account/Events/Messages/People/Search/Vault/Extras.swift` by topic), `Mentions` (the server's mention rule), emoji codec and catalog, message formatter, KLIPY client, Keychain, `YapLink` (links to places and channels). No WebRTC. |
-| `YapKit/Sources/YapVoice` | WebRTC mesh: `VoiceEngine` + `Peer` (perfect negotiation, Opus tuning, transmit gate, speaking levels, ICE restarts, link quality), `VoiceGate` (the transmit gate table), `VoiceHealth` (`PathWatch` ICE restart timing, `LinkQuality` "weak connection", `OwnLinkQuality` "Your connection is dropping some of your audio", `BoostLimiter`), `TalkCues` (`MutedNudge`, `PushToTalkLatch`, `ClipWatch`, `MediaDip`), `CallKeeper` (keeping calls across reconnects), `LevelMonitor` (the mic level while you're alone), `VoiceController` (join → own echo → offer, hints, the audio session, watching and sharing a screen), `MicCheck` (Hear yourself), `SyntheticAudioDevice` (fake mic for tests), `PeerStats` (one connection's `getStats()`, boiled down; never an address); the call report: `CallReport` (the notes and their text), `CallNotes` (takes them during a call) and `CallReportStore` (the last three), `CallSurroundings` (device, audio route, network kind, `MicModes`); screen sharing: `ScreenShare` (`ScreenQuality` presets, the `ScreenWatch` viewer states, `ScreenAudience` "Watching: …", H.264-first `ScreenCodecs`), `ScreenRenderer` (decoded frames → `AVSampleBufferDisplayLayer`), `ScreenFeeder` (+ `FrameRelay`, `SyntheticScreenFeeder`), `MacScreenFeeder` (ScreenCaptureKit + the system picker), `BroadcastScreenFeeder` (iPhone/iPad: the extension's pictures); `BackgroundCall` (the rules for a call off screen on iPhone). |
+| `YapKit/Sources/YapVoice` | WebRTC mesh: `VoiceEngine` + `Peer` (perfect negotiation, Opus tuning, transmit gate, speaking levels, ICE restarts, link quality), `VoiceGate` (the transmit gate table), `VoiceHealth` (`PathWatch` ICE restart timing, `LinkQuality` "weak connection", `OwnLinkQuality` "Your connection is dropping some of your audio", `BoostLimiter`), `TalkCues` (`MutedNudge`, `PushToTalkLatch`, `ClipWatch`, `MediaDip`), `CallKeeper` (keeping calls across reconnects), `LevelMonitor` (the mic level while you're alone), `VoiceController` (join → own echo → offer, hints, the audio session, watching and sharing a screen), `MicCheck` (Hear yourself), `SyntheticAudioDevice` (fake mic for tests), `PeerStats` (one connection's `getStats()`, boiled down; never an address); the call report: `CallReport` (the notes and their text), `CallNotes` (takes them during a call) and `CallReportStore` (the last three), `CallSurroundings` (device, audio route, network kind, `MicModes`); screen sharing: `ScreenShare` (`ScreenQuality` presets, the `ScreenWatch` viewer states, `ScreenAudience` "Watching: …", H.264-first `ScreenCodecs`), `ScreenRenderer` (decoded frames → `AVSampleBufferDisplayLayer`), `ScreenFeeder` (+ `FrameRelay`, `SyntheticScreenFeeder`), `MacScreenFeeder` (ScreenCaptureKit + the system picker), `BroadcastScreenFeeder` (iPhone/iPad: the extension's pictures); `BackgroundCall` (the rules for a call off screen on iPhone) and `BackOnScreen` (back in front: when the sound is started again). |
 | `YapKit/Sources/YapScreenLink` | The extension ↔ app link: a Unix domain socket in the App Group's container, the framing (`ScreenLinkWire`), both ends, and `FrameScaler` (VideoToolbox). No WebRTC. |
 | `Tools/` | `web-voice-peer.mjs` + `run-voice-interop.sh` (voice interop test), `seed-demo.mjs` (screenshot data), `make-icons.swift` (every raster icon, app + web: the pixel speech bubble on teal). |
 
@@ -303,7 +303,11 @@ written order, other errors dropping the copy and returning its text; with
 the dev server, twelve at once plus two more all arriving in order),
 `HeartbeatTests` (every ping has its own deadline; extra pings never drop a
 healthy socket; frames answered in the order sent), `BackgroundCallTests`
-(a call off screen on iPhone, on a hand-cranked clock), `AudioAnchorTests`
+(a call off screen on iPhone, on a hand-cranked clock), `BackOnScreenTests`
+(coming back to Yap in a call: running sound is left alone, stopped sound
+started again; on the iOS simulator also against WebRTC's real session
+object, which by itself takes every return for the end of an interruption),
+`AudioAnchorTests`
 (iOS simulator: the call's audio device never goes quiet while people come
 and go), `BroadcastFeederTests` and `YapScreenLinkTests` (the extension ↔ app
 link: framing, sizes, rotation, the scaler, a real socket both ways, either
@@ -1321,15 +1325,40 @@ estimator sends probe padding through an audio-only call. Video keeps it.
   restarts its unit when an interruption ends or the app becomes active, so
   `AudioSessionWatch.restartSound` hands its session that same notice. The
   call report names each failure's Core Audio code (`'!pri'`, `'!int'`…).
-  What Yap can't prevent (a phone call or an alarm keeping the sound, sound
-  that still won't start, a minute without the server, iOS stopping Yap)
-  ends the call for real and says so: a "You left Lounge" notification with
-  the reason, one tap to rejoin (`BackgroundCall`, `CallWatch`; an
-  interruption or stopped sound gets ~20 s of background time first; a note
-  scheduled 40 s ahead and pushed back every 5 s fires by itself if Yap is
-  stopped, and Yap leaves when it wakes up after that). Only the background
+  What Yap can't prevent (a phone call or an alarm keeping the sound, a
+  minute without the server, iOS stopping Yap) ends the call for real and
+  says so: a "You left Lounge" notification with the reason, one tap to
+  rejoin (`BackgroundCall`, `CallWatch`; an interruption gets ~20 s of
+  background time first; a note scheduled 40 s ahead and pushed back every
+  5 s fires by itself if Yap is stopped, and Yap leaves when it wakes up
+  after that). **Sound that won't start again doesn't end the call** (since
+  build 18; maintainer, 2026-11-21: "we don't have me leave the call"): after
+  4 s of failed tries off screen a notification says "Yap lost your mic and
+  speaker. You're still in Lounge. Tap to get them back.", Yap stays in the
+  call and keeps trying, and opening it starts the sound (iOS let a locked
+  phone's audio unit fail with 'what' on every background try, and Yap used
+  to leave after 20 s). If iOS then stops Yap, the 40 s note says so as for
+  any stop. The call report also gets "Yap off screen"/"Yap on screen" and
+  iOS's own interruption notices with their reason ("iOS: interruption
+  began (iOS suspended Yap)"), which WebRTC's callbacks leave out. Only the background
   counts as off screen: `.inactive` (Siri, dictation, Control Center, a
   notification pulled down) is still on screen.
+  **Coming back to Yap leaves running sound alone** (since build 19).
+  WebRTC takes every "the app became active" for the end of an interruption
+  (`-[RTCAudioSession handleApplicationDidBecomeActive:]`), and with
+  iOS-Holding its audio device answers that by stopping the audio unit and
+  starting it again, running or not. iOS only lets an app on screen start
+  the mic, so a look at Yap that ended in that moment left the unit stopped
+  off screen, and every try failed with 'what' until Yap was opened again
+  (2026-12-05: "Yap off screen", "Interruption over", "The audio unit
+  wouldn't start", 21 s without mic and speaker; the same shape on
+  2026-11-21). `AudioSessionWatch.gateBecomingActive` takes WebRTC's notice
+  away and hands it on only when there's sound to get back (`BackOnScreen`:
+  not in a call, an interruption iOS never ended, a failed start still
+  being retried, or nothing from the mic for a second), and looks once more
+  2 s later while Yap is still in front. A WebRTC without that method keeps
+  its own notice. So "Interruption over" no longer follows every "Yap on
+  screen" in a call report: only when the sound was started again.
   Outside calls the app's session is `.ambient`, so muted GIF videos never
   stop someone's music. **High-quality headphone audio** (Settings › Voice › Mic & output,
   off by default) keeps Bluetooth headphones in A2DP (stereo, full band;
@@ -1400,12 +1429,26 @@ estimator sends probe padding through an audio-only call. Video keeps it.
   Yap was quit, and on iPhone the round 4 "You left Lounge" reasons). A
   line per person every 10 s for the first minute, then every minute
   (`Ana: rtt 38 ms, lost 0.4 %, patched 0.1 %, 129 kbps in, 131 out`), at
-  most 2,000 lines. **Copy call report** (the call sheet's ⋯) and **Copy
+  most 2,000 lines. **What happened outlives the readings:** once the
+  timeline is full, the oldest of those per-minute lines go first and the
+  report says how many ("…of the oldest per-minute readings left out to make
+  room: everything that happened is here"); only when none are left do the
+  oldest lines go (maintainer, 2026-12-06: "if the log doesnt save
+  everything then it doesnt seem very helpful"). A person's codec line (`Ana: sound red+opus out,
+  red+opus in`) is said once per connection: one that has sent RED stays a
+  RED connection, though its copies don't show in every 2 s (a friend's
+  line used to flip every few seconds and pushed the first 1 h 41 of a
+  call off the top, 2026-12-05). **Copy call report** (the call sheet's ⋯) and **Copy
   last call report** (Settings › Voice › Call report; "No call yet." until
   there's one) put it on the clipboard as plain text: "Call report copied."
   The last three stay as JSON in `Application Support/<bundle id>/Call
   reports` (`CallReportStore`), saved as the call goes (at least every
   10 s), so a call iOS cut short still has its notes ("Ended: unknown…").
+  **Earlier calls** (a drop-down under Copy last call report, since build
+  18) copies either of the two before the last, each listed as "Gaming ·
+  Sat 15:47 · 4:51" plus how it ended when it wasn't you leaving, so a call
+  that went wrong can still be sent after you've joined another
+  (`CallNotes.earlierReports`, `CallReport.label`).
   No addresses: candidates are read by *type* only (host, srflx, prflx,
   relay), and every piece of text (names, device and route names) goes
   through `CallReport.scrub`, which turns anything shaped like an IPv4/IPv6

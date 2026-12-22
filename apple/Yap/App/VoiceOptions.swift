@@ -113,6 +113,8 @@ enum CallReportWords {
     static let copy = "Copy call report"
     /// Settings › Voice.
     static let copyLast = "Copy last call report"
+    /// Settings › Voice: the calls before that one.
+    static let earlier = "Earlier calls"
     static let note = "What Yap noticed about your last call: connections, lost audio, devices. No messages or IP addresses. Send it along when a call sounded off."
     static let copied = "Call report copied."
     static let none = "No call yet."

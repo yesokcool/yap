@@ -1,6 +1,27 @@
 {
-  "current": "0.57.0",
+  "current": "0.59.0",
   "releases": [
+    {
+      "version": "0.59.0",
+      "date": "2026-12-22",
+      "title": "New stuff",
+      "items": [
+        "iPhone and Mac: Settings › Voice › Earlier calls copies the report of either of your two calls before the last one.",
+        "iPhone: when iOS won't give Yap the mic and speaker back with the screen off, you stay in the call and a notification asks for one tap to get them back, instead of being taken out after 20 seconds.",
+        "iPhone: opening Yap during a call and leaving it again right away no longer takes your mic and speaker away.",
+        "iPhone and Mac: a long call's report keeps more of the call: a friend's codec is noted once instead of every few seconds.",
+        "iPhone and Mac: a long call's report keeps everything that happened in the call; when it's full, the oldest per-minute readings make room.",
+        "The privacy page has its right date again (10 November). Since 11 October it also covers earlier versions of drawings, changed names in the mod log, and the voice channel your device notes during a call so it can offer to put you back."
+      ]
+    },
+    {
+      "version": "0.58.0",
+      "date": "2026-11-21",
+      "title": "New stuff",
+      "items": [
+        "OBS links now follow you: they play whichever voice channel you're in, links made before this one too."
+      ]
+    },
     {
       "version": "0.55.0",
       "date": "2026-11-10",

@@ -104,13 +104,13 @@ export function renderModLog() {
 const OBS_OTHERS = ' others';
 
 /**
- * Settings › Voice › Advanced › Stream to OBS: the link for the channel, person and overlay picked.
+ * Settings › Voice › Advanced › Stream to OBS: the link for the person and overlay picked (it plays whichever channel you're in).
  * No invite key in it (since 2026-10-24): the listen token is all the OBS page needs.
  */
 export function renderObsLink() {
   $('obs-made').hidden = !state.obsToken;
   if (!state.obsToken) return;
-  const params = new URLSearchParams({ listen: state.obsToken, channel: $('obs-channel').value });
+  const params = new URLSearchParams({ listen: state.obsToken });
   if ($('obs-only').value === OBS_OTHERS) params.set('others', '1');
   else if ($('obs-only').value) params.set('only', $('obs-only').value);
   if ($('obs-sound-only').checked) params.set('overlay', '0');
@@ -175,8 +175,6 @@ export function openSettings(tab) {
   $('vault-change-btn').hidden = !state.vault.wrap;
   $('vault-lock-btn').hidden = !state.vault.key;
   state.obsToken = null; // a link is shown once, like an invite
-  $('obs-channel').innerHTML = [...state.channels.values()].filter((c) => c.kind === 'voice').sort((a, b) => a.position - b.position)
-    .map((c) => `<option value="${esc(c.id)}" ${c.id === state.voiceWanted ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
   // Everyone (you too: talk on your phone, record on the PC), everyone but you (your own mic already
   // goes into OBS), or one person (a source each).
   $('obs-only').innerHTML = `<option value="">Everyone in the call, you too</option><option value="${OBS_OTHERS}">Everyone but you</option>${[...state.users.values()].sort((a, b) => a.name.localeCompare(b.name))

@@ -217,6 +217,16 @@ louder than that: every client plays at `gain × your volume` through a
   `===`, and never read `source.volume` back (a fresh wrapper says 0). Find the
   voice by position and remember what you applied (the iPhone/Mac app's
   per-person volume never worked until 2026-10-11 because of this).
+- **WebRTC on iOS takes every `didBecomeActive` for the end of an
+  interruption** (`-[RTCAudioSession handleApplicationDidBecomeActive:]`), and
+  with the `WebRTC-Audio-iOS-Holding` field trial the end of an interruption
+  stops the audio unit and starts it again, running or not. iOS only lets an
+  app on screen start the mic: come to the app and leave within that moment,
+  and the unit is stopped off screen, where every start fails with `'what'`.
+  Take WebRTC's observer away (`removeObserver(RTCAudioSession.sharedInstance(),
+  name: UIApplication.didBecomeActiveNotification, object: nil)`) and call its
+  method yourself only when the sound isn't running (the iPhone app since
+  2026-12-06: `AudioSessionWatch.gateBecomingActive`, `BackOnScreen`).
 - **StereoPannerNode puts the middle at −3 dB:** pan with per-ear gains.
   **Ctrl+wheel zooms the page** unless the listener is non-passive (a trackpad
   pinch is a Ctrl+wheel too); egui turns it into `zoom_delta`, so read raw

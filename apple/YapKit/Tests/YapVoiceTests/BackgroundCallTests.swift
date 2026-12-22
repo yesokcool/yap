@@ -93,13 +93,26 @@ struct BackgroundCallTests {
         #expect(ticks(&rules, from: 125, to: 400).allSatisfy { $0 == .armNote })
     }
 
-    @Test func soundThatWontComeBackEndsTheCallAfterTheGrace() {
+    @Test func soundThatWontComeBackSaysSoAndStaysInTheCall() {
+        // A locked phone, 2026-11-21: iOS refused to start the sound ('what') on every try.
         var rules = offScreen()
         #expect(rules.soundFailed(at: 113) == [.keepAwake], "the sound is what keeps Yap running: ask for time")
-        let effects = ticks(&rules, from: 115, to: 135)
-        #expect(effects.last == .leave(.soundFailed, notify: true), "\(effects)")
-        #expect(effects.filter { if case .leave = $0 { true } else { false } }.count == 1)
-        #expect(rules.call(false, at: 135) == [.disarmNote, .letSleep])
+        #expect(rules.tick(at: 115) == [.armNote], "not at once: the first tries often get it back")
+        #expect(rules.tick(at: 120) == [.armNote, .soundLostNote], "then: tap to get them back")
+        let effects = ticks(&rules, from: 125, to: 200)
+        #expect(!effects.contains { if case .leave = $0 { true } else { false } }, "never leaves for it: \(effects)")
+        #expect(!effects.contains(.soundLostNote), "said once")
+        // Opened from the note: on screen WebRTC starts the sound again; the note goes.
+        #expect(rules.scene(active: true, at: 205) == [.disarmNote, .clearSoundNote, .letSleep])
+        #expect(rules.soundRecovered(at: 206).isEmpty)
+    }
+
+    @Test func soundBackOffScreenTakesTheNoteBack() {
+        var rules = offScreen()
+        _ = rules.soundFailed(at: 113)
+        _ = rules.tick(at: 120)
+        #expect(rules.soundRecovered(at: 130) == [.clearSoundNote])
+        #expect(rules.tick(at: 135) == [.armNote, .letSleep])
     }
 
     @Test func soundLostOnScreenIsGivenTimeOffScreen() {
@@ -107,7 +120,10 @@ struct BackgroundCallTests {
         _ = rules.call(true, at: 0)
         #expect(rules.soundFailed(at: 10).isEmpty)
         #expect(rules.scene(active: false, at: 12) == [.armNote, .keepAwake])
-        #expect(rules.timeRunningOut(at: 40) == [.leave(.soundFailed, notify: true)])
+        // iOS takes its time back before a tick said anything: say it now, then sleep (no leaving).
+        #expect(rules.timeRunningOut(at: 40) == [.soundLostNote, .letSleep])
+        // Stopped by iOS after that: the armed note says so, and waking up makes it true.
+        #expect(rules.tick(at: 900) == [.leave(.stopped, notify: false)])
     }
 
     @Test func soundBackOnScreenIsForgotten() {

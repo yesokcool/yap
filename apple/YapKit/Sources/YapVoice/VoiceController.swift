@@ -5,6 +5,9 @@ import os
 import YapCore
 import YapScreenLink
 @preconcurrency import WebRTC
+#if os(iOS)
+import UIKit
+#endif
 
 /// Per-device voice preferences (the web keeps the same ones in localStorage).
 public struct VoiceSettings: Codable, Sendable, Equatable {
@@ -289,7 +292,10 @@ public final class VoiceController: VoiceCoordinator {
             watch.highQualityBluetooth = { [weak self] in self?.settings.highQualityBluetooth == true }
             watch.onEvent = { [weak self] event in self?.audioSessionEvent(event) }
             watch.onNote = { [weak self] text in self?.notes.note(text) }
+            watch.restartsSoundOnScreen = { [weak self] in self?.backOnScreenRestartsSound ?? true }
             RTCAudioSession.sharedInstance().add(watch)
+            watch.watchRawInterruptions()
+            watch.gateBecomingActive()
             sessionWatch = watch
         }
         #endif
@@ -1029,6 +1035,15 @@ extension VoiceController {
     static let soundRetries: [TimeInterval] = [1, 2, 4, 8]
     static let soundRetryEvery: TimeInterval = 10
 
+    /// Yap is in front again: does WebRTC need to hear it, and so start the
+    /// sound again (`BackOnScreen`)? Not while the call's sound runs.
+    fileprivate var backOnScreenRestartsSound: Bool {
+        BackOnScreen.restartsSound(inCall: isInVoice,
+                                   interrupted: audioInterrupted || sessionWatch?.isInterrupted == true,
+                                   recovering: soundRecovery != nil,
+                                   micRanAt: engine.micRanAt, now: VoiceEngine.now)
+    }
+
     /// What iOS did to the call's audio: into the call report, and on to
     /// the app (`BackgroundCall`).
     private func audioSessionEvent(_ event: AudioSessionEvent) {
@@ -1134,6 +1149,11 @@ public enum AudioSessionSetup {
 /// configuration back. When the sound won't start again, `VoiceController`
 /// tries again (`restartSound`); a mic that still delivers nothing shows as
 /// "Your mic is sending silence" (`VoiceEngine.micSilent`).
+///
+/// It also stands between "Yap became active" and WebRTC
+/// (`gateBecomingActive`): WebRTC restarts the audio unit on every return to
+/// the app, which took the sound away when Yap left the screen again in that
+/// moment (`BackOnScreen`).
 final class AudioSessionWatch: NSObject, RTCAudioSessionDelegate, @unchecked Sendable {
     /// Read and written on the main thread only.
     nonisolated(unsafe) var isInCall: (@MainActor () -> Bool)?
@@ -1144,6 +1164,98 @@ final class AudioSessionWatch: NSObject, RTCAudioSessionDelegate, @unchecked Sen
     nonisolated(unsafe) var onNote: (@MainActor (String) -> Void)?
     /// `restartSound` is going through WebRTC's interruption handling (main thread).
     nonisolated(unsafe) private var restarting = false
+    /// Should WebRTC hear that Yap became active (`BackOnScreen.restartsSound`)? Main thread.
+    nonisolated(unsafe) var restartsSoundOnScreen: (@MainActor () -> Bool)?
+    /// iOS began an interruption and hasn't ended it, as of its own notices
+    /// (known the moment they're posted; `onEvent` comes a main-queue hop later).
+    private let interrupted = OSAllocatedUnfairLock(initialState: false)
+    var isInterrupted: Bool { interrupted.withLock { $0 } }
+    /// `gateBecomingActive` took WebRTC's notice (main thread, like the three below).
+    nonisolated(unsafe) private var gated = false
+    /// Yap is in front: between "became active" and "will resign active".
+    nonisolated(unsafe) private var inFront = false
+    /// How many times Yap became active (a second look belongs to one of them).
+    nonisolated(unsafe) private var activations = 0
+    private let lookAgainAfter: TimeInterval
+    /// `-[RTCAudioSession handleApplicationDidBecomeActive:]`: WebRTC's own
+    /// answer to the app becoming active (not in its public headers).
+    private static let webRTCBecameActive = NSSelectorFromString("handleApplicationDidBecomeActive:")
+
+    init(lookAgainAfter: TimeInterval = BackOnScreen.lookAgainAfter) {
+        self.lookAgainAfter = lookAgainAfter
+        super.init()
+    }
+
+    deinit {
+        ungateBecomingActive()
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: Yap in front again
+
+    /// From now on Yap decides whether WebRTC hears that the app became
+    /// active. WebRTC's session takes each one for the end of an interruption
+    /// and, with iOS-Holding, stops and restarts even a running audio unit;
+    /// its notice is taken away and handed on (`passOn`) only when
+    /// `restartsSoundOnScreen` says there's sound to get back. A WebRTC
+    /// without that method keeps its own notice: nothing changes.
+    @MainActor func gateBecomingActive() {
+        let rtc = RTCAudioSession.sharedInstance()
+        guard !gated, rtc.responds(to: Self.webRTCBecameActive) else { return }
+        gated = true
+        let center = NotificationCenter.default
+        center.removeObserver(rtc, name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(becameActive(_:)), name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(resignedActive(_:)), name: UIApplication.willResignActiveNotification, object: nil)
+    }
+
+    /// WebRTC gets its own notice back (this watch is going away).
+    private func ungateBecomingActive() {
+        guard gated else { return }
+        gated = false
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.removeObserver(self, name: UIApplication.willResignActiveNotification, object: nil)
+        let rtc = RTCAudioSession.sharedInstance()
+        center.addObserver(rtc, selector: Self.webRTCBecameActive, name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    @objc private func becameActive(_ notification: Notification) {
+        // (UIKit posts it on the main thread.)
+        guard Thread.isMainThread else { return passOn() }
+        MainActor.assumeIsolated {
+            inFront = true
+            activations += 1
+            guard restartsSoundOnScreen?() == false else { return passOn() }
+            // The call's sound runs: nothing ended, nothing to start. One
+            // more look in a moment, in case iOS only now says it stopped.
+            let turn = activations
+            DispatchQueue.main.asyncAfter(deadline: .now() + lookAgainAfter) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.inFront, self.activations == turn, self.isInCall?() == true,
+                          self.restartsSoundOnScreen?() == true else { return }
+                    self.onNote?("The sound stopped as Yap came on screen: starting it again")
+                    self.passOn()
+                }
+            }
+        }
+    }
+
+    @objc private func resignedActive(_ notification: Notification) {
+        inFront = false
+    }
+
+    /// What WebRTC does by itself when the app becomes active: the end of an
+    /// interruption for its session and its audio device. (Its method only
+    /// logs the notification it's given: none is needed.)
+    private func passOn() {
+        interrupted.withLock { $0 = false }
+        let rtc = RTCAudioSession.sharedInstance()
+        guard rtc.responds(to: Self.webRTCBecameActive) else { return }
+        _ = rtc.perform(Self.webRTCBecameActive, with: nil)
+    }
+
+    // MARK: Starting the sound again
 
     /// Start the sound again the way WebRTC does when an interruption ends
     /// or Yap comes back on screen: activate the session and restart the
@@ -1168,6 +1280,48 @@ final class AudioSessionWatch: NSObject, RTCAudioSessionDelegate, @unchecked Sen
     private func tell(_ event: AudioSessionEvent) {
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated { self?.onEvent?(event) }
+        }
+    }
+
+    /// iOS's own interruption notices, for the call report with what WebRTC
+    /// leaves out: why it began (another app, iOS suspending Yap, a route
+    /// gone) and whether to resume. A locked phone's sound wouldn't start
+    /// again on 2026-11-21 after two "Interruption over" with no beginning:
+    /// this says what they were.
+    func watchRawInterruptions() {
+        NotificationCenter.default.addObserver(self, selector: #selector(rawInterruption(_:)),
+                                               name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
+    @objc func rawInterruption(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let raw = (info[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        interrupted.withLock { $0 = type == .began }
+        // (Ours, from `restartSound`, on the main thread: not iOS's.)
+        if Thread.isMainThread, restarting { return }
+        switch type {
+        case .began:
+            let reason = (info[AVAudioSessionInterruptionReasonKey] as? NSNumber)?.uintValue
+            let suspended = (info["AVAudioSessionInterruptionWasSuspendedKey"] as? NSNumber)?.boolValue == true
+            note("iOS: interruption began (\(Self.interruptionReason(reason))\(suspended ? ", Yap was suspended" : ""))")
+        case .ended:
+            let options = AVAudioSession.InterruptionOptions(rawValue: (info[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0)
+            note("iOS: interruption ended (\(options.contains(.shouldResume) ? "resume" : "don't resume"))")
+        @unknown default:
+            note("iOS: interruption \(raw)")
+        }
+    }
+
+    /// AVAudioSession.InterruptionReason by number (some are newer than the SDK's names).
+    static func interruptionReason(_ raw: UInt?) -> String {
+        switch raw {
+        case nil, 0: "another app or the system"
+        case 1: "iOS suspended Yap"
+        case 2: "the built-in mic was muted"
+        case 3: "the scene went to the background"
+        case 4: "the audio route went away"
+        case let other?: "reason \(other)"
         }
     }
 
