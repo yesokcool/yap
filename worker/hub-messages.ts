@@ -348,6 +348,26 @@ function pollVotes(hub: HubHost, id: string, options: number): string[][] {
   return votes;
 }
 
+/** Words of one search the database is asked about: it takes 100 bound values at most, channels included. */
+const SEARCH_WORDS = 8;
+/** The longest LIKE pattern Cloudflare's SQLite takes; a longer one is an error, not a slow search. */
+const LIKE_BYTES = 50;
+
+/**
+ * A pattern every message with `word` in it matches: as much of its start as
+ * fits. SQLite only knows that A is a, so any letter past ASCII is let through
+ * ("_" is one character, and one byte) and "École" and "ПРИВЕТ" are found.
+ */
+function likePattern(word: string) {
+  let start = '';
+  for (const c of word) {
+    const piece = c > '\x7f' ? '_' : /[\\%_]/.test(c) ? `\\${c}` : c;
+    if (start.length + piece.length > LIKE_BYTES - 2) break;
+    start += piece;
+  }
+  return `%${start}%`;
+}
+
 /**
  * Plain-text search, newest first (what the words mean: web/js/search-terms.js,
  * shared with the page). A LIKE scan is fine at friend-group size.
@@ -370,11 +390,10 @@ export function onSearch(hub: HubHost, ws: WebSocket, me: Attachment, msg: Extra
     args.push(...all);
   }
   for (const what of has) where.push(what === 'link' ? "body LIKE '%http%'" : `${what} IS NOT NULL`);
-  for (const word of words) {
-    // SQLite only knows that A is a: any other letter is let through here
-    // ("_" is one character) and compared below, so "École" and "ПРИВЕТ" are found.
+  // The database narrows it down and the check below decides, so the longest few words are enough here.
+  for (const word of [...words].sort((x, y) => y.length - x.length).slice(0, SEARCH_WORDS)) {
     where.push("body LIKE ? ESCAPE '\\'");
-    args.push(`%${[...word].map((c) => (c > '\x7f' ? '_' : /[\\%_]/.test(c) ? `\\${c}` : c)).join('')}%`);
+    args.push(likePattern(word));
   }
   const rows: MessageRow[] = [];
   for (const row of hub.sql.exec<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM messages WHERE ${where.join(' AND ')} ORDER BY ts DESC`, ...args)) {

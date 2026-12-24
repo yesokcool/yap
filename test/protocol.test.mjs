@@ -1693,6 +1693,20 @@ await test('search: words, from:, has:, one channel or everywhere; encrypted not
     assert.deepEqual((await a.next((m) => m.t === 'search.results')).messages.map((m) => m.id), [accented.id], q);
   }
   await new Promise((r) => setTimeout(r, 2100));
+  // The database refuses a pattern over 50 bytes, and more than 100 things to match on at once.
+  const link = `https://example.com/${tag}/a-long-path_with-100%25-of-it/and-then-some-more`;
+  a.send({ t: 'send', channelId: 'general', body: `see ${link} for the plan`, nonce: 'srlong' });
+  const long = (await a.next((m) => m.t === 'message' && m.nonce === 'srlong')).message;
+  a.send({ t: 'send', channelId: 'general', body: `see ${link.slice(0, -4)}less for the plan`, nonce: 'srlong2' });
+  await a.next((m) => m.t === 'message' && m.nonce === 'srlong2');
+  const letters = `${tag} ${Array.from({ length: 90 }, (_, i) => 'planse'[i % 6]).join(' ')}`;
+  for (const [q, n] of [[link, 1], [`"see ${link} for the plan"`, 1], [`"see ${link} for`, 1], [`"${link} for a plan"`, 0], [letters, 2]]) {
+    await new Promise((r) => setTimeout(r, 2100));
+    a.send({ t: 'search', q });
+    const got = await a.next((m) => m.t === 'search.results' || (m.t === 'error' && m.re === 'search'));
+    assert.equal(got.messages?.length, n, `${q}: ${JSON.stringify(got.code ?? got.message ?? got.messages?.length)}`);
+    if (n === 1) assert.equal(got.messages[0].id, long.id, q);
+  }
   a.send({ t: 'search', q: `${tag} ÀÀÀÀÀ` });
   assert.equal((await a.next((m) => m.t === 'search.results')).messages.length, 0, 'an accented letter is not just any letter');
   await new Promise((r) => setTimeout(r, 2100));
