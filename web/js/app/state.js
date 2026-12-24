@@ -140,6 +140,8 @@ export function memberNames() {
 export const awayOf = (user) => (user?.away && (user.away.until === null || user.away.until > Date.now()) ? user.away : null);
 
 export const MAX_BODY = 40_000;
+/** A poll's question (LIMITS.pollQuestionChars). */
+export const MAX_POLL_QUESTION = 300;
 /** The server's limit on one frame, in characters of JSON (bigger ones are refused as bad_frame). */
 export const MAX_FRAME = 384 * 1024;
 export const LONG_CHARS = 3000;

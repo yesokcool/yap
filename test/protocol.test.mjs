@@ -2452,6 +2452,12 @@ if (ADMIN) {
     const dupMsg = (await dup.next((m) => m.t === 'message' && m.nonce === 'd1')).message;
     const dupEmoji = (await (await upload(png(), `dup_${rid()}`, dup.ready.sid, KEY, 'image/png', dup.ready.uploadToken)).json()).emoji;
 
+    const slot = Math.floor(Date.now() / 1_800_000);
+    for (const [who, slots] of [[real, [slot + 2, slot + 3]], [dup, [slot + 3, slot + 9]]]) {
+      who.send({ t: 'when.set', slots });
+      await who.next((m) => m.t === 'when' && m.uid === who.uid);
+    }
+
     const merged = await (await fetch(`${BASE}/api/admin/merge-users?from=${dup.uid}&into=${real.uid}`, { method: 'POST', ...auth })).json();
     assert.equal(merged.ok, true, JSON.stringify(merged));
     await new Promise((r) => setTimeout(r, 300)); // everyone got bounced to reconnect
@@ -2466,6 +2472,14 @@ if (ADMIN) {
     again.send({ t: 'history', channelId: 'general', limit: 10 });
     const h = await again.next((m) => m.t === 'history');
     assert.equal(h.messages.find((m) => m.id === dupMsg.id).uid, real.uid, "duplicate's messages now read as the real account");
+    const free = async () => {
+      again.send({ t: 'when.get' });
+      return (await again.next((m) => m.t === 'when.all')).people.filter((p) => p.uid === real.uid || p.uid === dup.uid);
+    };
+    assert.deepEqual(await free(), [{ uid: real.uid, slots: [slot + 2, slot + 3, slot + 9] }], "one person in When's good, with both accounts' times");
+    again.send({ t: 'when.set', slots: [] });
+    await again.next((m) => m.t === 'when' && m.uid === real.uid);
+    assert.deepEqual(await free(), [], 'clearing clears both');
     again.send({ t: 'delete', id: dupMsg.id });
     assert.equal((await again.next((m) => m.t === 'deleted')).id, dupMsg.id, 'and the real account can delete them');
 
@@ -2548,6 +2562,8 @@ await test('polls: 2–10 distinct options, one vote each (change / take back), 
   assert.deepEqual(await votes(), [[], [], [A.uid]], 'null takes it back');
   A.send({ t: 'poll.vote', id: poll.id, option: 7 });
   assert.equal(await sendErr(A, 'poll.vote'), 'bad_poll');
+  A.send({ t: 'edit', id: poll.id, body: 'x'.repeat(301) });
+  assert.equal(await sendErr(A, 'edit'), 'bad_poll', 'an edited question keeps the limit');
   B.send({ t: 'history', channelId: 'general', limit: 5 });
   assert.deepEqual((await B.next((m) => m.t === 'history')).messages.find((m) => m.id === poll.id).poll.votes, [[], [], [A.uid]]);
   A.send({ t: 'delete', id: poll.id });

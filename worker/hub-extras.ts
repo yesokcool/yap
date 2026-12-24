@@ -146,14 +146,18 @@ export async function startDueHangs(hub: HubHost) {
 
 function whenPeople(hub: HubHost): { uid: string; slots: number[] }[] {
   const [from, to] = whenWindow();
-  const people: { uid: string; slots: number[] }[] = [];
+  // By account: merged accounts may each have painted times, and they're one person's.
+  const people = new Map<string, number[]>();
   for (const r of hub.sql.exec<{ user_id: string; slots: string }>('SELECT user_id, slots FROM when_slots').toArray()) {
     const slots = (JSON.parse(r.slots) as number[]).filter((s) => s >= from && s < to);
     // Weekly clear: anything from before last week is gone for good.
     if (!slots.length) hub.sql.exec('DELETE FROM when_slots WHERE user_id = ?', r.user_id);
-    else people.push({ uid: hub.canonical(r.user_id), slots });
+    else {
+      const uid = hub.canonical(r.user_id);
+      people.set(uid, [...(people.get(uid) ?? []), ...slots]);
+    }
   }
-  return people;
+  return [...people].map(([uid, slots]) => ({ uid, slots: [...new Set(slots)].sort((a, b) => a - b) }));
 }
 
 export function onWhenGet(hub: HubHost, ws: WebSocket) {
@@ -165,6 +169,8 @@ export function onWhenSet(hub: HubHost, me: Attachment, msg: Extract<ClientMessa
   const [from, to] = whenWindow();
   const slots = [...new Set(msg.slots.filter((s) => Number.isInteger(s) && s >= from && s < to))].sort((a, b) => a - b);
   if (slots.length > LIMITS.whenSlots) throw new ClientError('too_many', 'That’s a lot of free time.');
+  // The whole set is replaced, so times painted from an account merged into this one go too.
+  for (const uid of hub.identitiesOf(me.uid)) if (uid !== me.uid) hub.sql.exec('DELETE FROM when_slots WHERE user_id = ?', uid);
   if (slots.length) {
     hub.sql.exec(
       'INSERT INTO when_slots (user_id, slots, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET slots = excluded.slots, updated_at = excluded.updated_at',

@@ -223,6 +223,8 @@ export function onEdit(hub: HubHost, me: Attachment, msg: Extract<ClientMessage,
   if (!channel) throw new ClientError('no_channel', 'That channel does not exist.');
   const body = typeof msg.body === 'string' ? msg.body.replace(/\s+$/, '') : '';
   if (!body.trim() && !row.gif && !row.image) throw new ClientError('empty', 'Message is empty. Delete it instead.');
+  // A poll's question keeps its limit when it's edited.
+  if (body.length > LIMITS.pollQuestionChars && row.extra && (JSON.parse(row.extra) as MessageExtra).poll) throw new ClientError('bad_poll', `Ask a question (up to ${LIMITS.pollQuestionChars} characters).`);
   if (body.length > bodyLimit(channel, body)) throw tooLong(channel, body);
   if (body === row.body) return;
   const now = Date.now();

@@ -397,7 +397,8 @@ Personal space, `replyTo` may point at any message you can read — that's
 A shared when2meet-style planner, Monday–Sunday. Times are **slots** =
 half hours since the Unix epoch (`floor(ms / 1_800_000)`), so everyone sees
 the same moments in their own time zone.
-- `when.get` → `when.all { people: [{ uid, slots }] }`.
+- `when.get` → `when.all { people: [{ uid, slots }] }`, one entry per person
+  (merged accounts' times are put together).
 - `when.set { slots }` replaces your whole set (≤ 1000 slots, only from the
   start of last week to the end of the week after next are kept; empty =
   clear) →

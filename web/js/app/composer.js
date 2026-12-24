@@ -9,7 +9,7 @@ import { GifPicker, gifHtml, watchGifs, forgetGifs, reportShare } from '../gifs.
 import { EmojiPicker, EmojiSuggest, encodeEmojis, plainEmojis, uploadEmoji } from '../emoji.js';
 import { confirmSheet } from '../sheet.js';
 import { encryptBlob, isEncryptedNote } from '../vault.js';
-import { $, MAX_BODY, MAX_PICTURE, TYPING_SEND_EVERY, coarsePointer, conn, emojiList, emojisByName, findMessage, isPersonalChannel, personalId, sealedHere, state } from './state.js';
+import { $, MAX_BODY, MAX_PICTURE, MAX_POLL_QUESTION, TYPING_SEND_EVERY, coarsePointer, conn, emojiList, emojisByName, findMessage, isPersonalChannel, personalId, sealedHere, state } from './state.js';
 import { autosize, avatar, hideToast, insertAtCaret, kb, openedBy, toast } from './ui.js';
 import { postBlob, postImage } from './uploads.js';
 import { nodeCache, renderMessages } from './messages.js';
@@ -167,6 +167,8 @@ function saveEdit(body) {
     cancelEdit();
     return askDelete(id);
   }
+  // Said here, with the edit still open: the page shows an edit before the server has answered.
+  if (m?.poll && body !== m.body && body.length > MAX_POLL_QUESTION) return toast(`A poll's question can be up to ${MAX_POLL_QUESTION} characters.`);
   // Nothing goes out while offline (edits aren't queued like new messages): the edit stays open
   // instead of looking saved and coming back as the old text.
   if (m && body !== (note ? note.text : m.body) && !conn?.open) return toast('Not connected right now. Your edit is still here; save it again in a moment.');
