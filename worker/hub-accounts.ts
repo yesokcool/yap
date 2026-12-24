@@ -161,13 +161,23 @@ async function issueToken(hub: HubHost, me: Attachment, uid: string, client: str
 
 // ── Your devices (Settings › Account) ──────────────────────────────────
 
-export function devicesOf(hub: HubHost, me: Attachment): Device[] {
+/**
+ * Your account's device rows. A device that signed in to an account merged into yours keeps that
+ * account's uid on its row, and gets into yours all the same (hello › canonical).
+ */
+function deviceRows(hub: HubHost, uid: string) {
+  const mine = hub.identitiesOf(uid);
   return hub.sql
     .exec<{ token_hash: string; client: string; label: string | null; created_at: number; last_seen: number; scope: string | null }>(
-      "SELECT token_hash, client, label, created_at, last_seen, scope FROM devices WHERE user_id = ? AND (scope IS NULL OR scope != 'handoff') ORDER BY last_seen DESC",
-      me.uid,
+      `SELECT token_hash, client, label, created_at, last_seen, scope FROM devices WHERE user_id IN (${mine.map(() => '?').join(', ')}) ORDER BY last_seen DESC`,
+      ...mine,
     )
-    .toArray()
+    .toArray();
+}
+
+export function devicesOf(hub: HubHost, me: Attachment): Device[] {
+  return deviceRows(hub, me.uid)
+    .filter((r) => r.scope !== 'handoff')
     .map((r) => ({
       id: r.token_hash.slice(0, 16),
       client: r.client,
@@ -187,15 +197,29 @@ function kickDevices(hub: HubHost, hashes: Set<string>) {
   }
 }
 
+/** Sign these device tokens out for good: no way back in, no more browser pushes there, every open page closed. */
+function dropDevices(hub: HubHost, hashes: string[]) {
+  for (const hash of hashes) {
+    hub.sql.exec('DELETE FROM devices WHERE token_hash = ?', hash);
+    hub.sql.exec('DELETE FROM push_subs WHERE token_hash = ?', hash);
+  }
+  kickDevices(hub, new Set(hashes));
+}
+
+/**
+ * Browser pushes from before v22 don't say which device turned them on, so signing out another
+ * device takes them all. A browser that's still signed in sends its own again when Yap next opens there.
+ */
+function dropUnclaimedPushes(hub: HubHost, uid: string) {
+  for (const id of hub.identitiesOf(uid)) hub.sql.exec('DELETE FROM push_subs WHERE user_id = ? AND token_hash IS NULL', id);
+}
+
 export function onRevokeDevice(hub: HubHost, ws: WebSocket, me: Attachment, id: string) {
   if (!/^[0-9a-f]{16}$/.test(id)) throw new ClientError('no_device', 'No such device.');
-  const rows = hub.sql
-    .exec<{ token_hash: string }>('SELECT token_hash FROM devices WHERE user_id = ? AND substr(token_hash, 1, 16) = ?', me.uid, id)
-    .toArray()
-    .filter((r) => r.token_hash !== me.tokenHash);
+  const rows = deviceRows(hub, me.uid).filter((r) => r.token_hash.startsWith(id) && r.token_hash !== me.tokenHash);
   if (!rows.length) throw new ClientError('no_device', 'No such device (to sign out this one, use Sign out).');
-  for (const r of rows) hub.sql.exec('DELETE FROM devices WHERE token_hash = ?', r.token_hash);
-  kickDevices(hub, new Set(rows.map((r) => r.token_hash)));
+  dropDevices(hub, rows.map((r) => r.token_hash));
+  if (rows.some((r) => r.client === 'web')) dropUnclaimedPushes(hub, me.uid); // (only browsers have them)
   hub.send(ws, { t: 'devices', devices: devicesOf(hub, me) });
 }
 
@@ -275,17 +299,15 @@ export async function onSetPin(hub: HubHost, ws: WebSocket, me: Attachment, msg:
 
 /** Revoke all of `uid`'s devices but `keep` (this one), and close their sockets. How many went. */
 function signOutDevices(hub: HubHost, uid: string, keep?: string): number {
-  const rows = hub.sql
-    .exec<{ token_hash: string; scope: string | null }>('SELECT token_hash, scope FROM devices WHERE user_id = ? AND token_hash != ?', uid, keep ?? '')
-    .toArray();
-  for (const r of rows) hub.sql.exec('DELETE FROM devices WHERE token_hash = ?', r.token_hash);
-  kickDevices(hub, new Set(rows.map((r) => r.token_hash)));
+  const rows = deviceRows(hub, uid).filter((r) => r.token_hash !== keep);
+  dropDevices(hub, rows.map((r) => r.token_hash));
+  dropUnclaimedPushes(hub, uid);
   return rows.filter((r) => r.scope !== 'handoff').length; // (an unused sign-in pass isn't a device)
 }
 
 export function onSignOut(hub: HubHost, ws: WebSocket, me: Attachment) {
-  if (me.tokenHash) hub.sql.exec('DELETE FROM devices WHERE token_hash = ?', me.tokenHash);
-  hub.kick(ws, 4001, 'signed out');
+  if (me.tokenHash) dropDevices(hub, [me.tokenHash]); // (this browser's other tabs share the token: they go too)
+  else hub.kick(ws, 4001, 'signed out');
 }
 
 /** Owner/mod: give someone a temporary password (they forgot theirs, or never set one). */
@@ -377,11 +399,8 @@ export async function onObsCreate(hub: HubHost, ws: WebSocket, me: Attachment) {
 }
 
 export function onObsRevoke(hub: HubHost, ws: WebSocket, me: Attachment) {
-  const hashes = hub.sql
-    .exec<{ token_hash: string }>("SELECT token_hash FROM devices WHERE user_id = ? AND scope = 'listen'", me.uid)
-    .toArray()
-    .map((r) => r.token_hash);
-  hub.sql.exec("DELETE FROM devices WHERE user_id = ? AND scope = 'listen'", me.uid);
+  const hashes = deviceRows(hub, me.uid).filter((r) => r.scope === 'listen').map((r) => r.token_hash);
+  for (const hash of hashes) hub.sql.exec('DELETE FROM devices WHERE token_hash = ?', hash);
   for (const other of hub.ctx.getWebSockets()) {
     const a = other.deserializeAttachment() as Attachment;
     if (a.listen && a.tokenHash && hashes.includes(a.tokenHash)) hub.kick(other, 4003, 'revoked');

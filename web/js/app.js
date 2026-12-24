@@ -16,7 +16,7 @@ import { closePopover, copyByHand, hideGate, openedBy, showGate, toast } from '.
 import { applyTheme } from './app/look.js';
 import { postSound } from './app/uploads.js';
 import { bindUpdates, onBuild, reloadForUpdate, restoreAfterUpdate } from './app/updates.js';
-import { syncBrowserPush } from './app/push.js';
+import { disableBrowserPush, syncBrowserPush } from './app/push.js';
 import { LINKABLE, boardCursors, drawBoard, hasBoard, hereLink, setView, spaceWorld, watchParty, whenPlanner } from './app/places.js';
 import { adoptResumed, bindShareDialog, onVoiceRowWheel, setVolumeFor, changeScreenShare, deferLeaveChime, dismissRejoin, dropGhost, holdGhost, joinVoice, leaveVoice, onSound, onVoice, openVoiceMore, rejoinVoice, renderSharePanel, renderVoicePanel, stopWatchingScreen, toggleDeafen, toggleMute, toggleScreenShare, voice, watchScreen } from './app/voice-ui.js';
 import { bindChannelDialog, bindLinkDialog, openChannelDialog, openLinkDialog, renderChannels, renderConn, renderHeader, renderLinks, renderRequests, renderUserPanel, showVersion, startMinecraft } from './app/sidebar.js';
@@ -1202,9 +1202,13 @@ function onClick(e) {
         danger: true,
       }).then((yes) => {
         if (!yes) return;
-        conn?.send({ t: 'account.signout' });
-        save({ token: '', name: '', uid: '' });
-        setTimeout(() => location.reload(), 300);
+        // This browser stops getting pushes first (the server drops them too); never waits long for it.
+        const unpushed = Promise.race([disableBrowserPush().catch(() => {}), new Promise((done) => setTimeout(done, 1500))]);
+        unpushed.then(() => {
+          conn?.send({ t: 'account.signout' });
+          save({ token: '', name: '', uid: '' });
+          setTimeout(() => location.reload(), 300);
+        });
       });
     case 'reset-pin': {
       const user = state.users.get(el.dataset.uid);

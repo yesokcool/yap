@@ -1431,6 +1431,63 @@ await test('pushes turned off stay off, though the browser sends its subscriptio
   assert.equal((await b.next((m) => m.t === 'notify')).topic, bTopic);
 });
 
+await test("signing a device out ends its browser's pushes and closes its other tabs: Sign out, someone else's hand on it, a new password", async () => {
+  const name = `Pushed ${RUN}`;
+  const first = await new Client(name).open();
+  await first.hello();
+  let password = TEST_PASSWORD;
+  /** A browser signed in with name + password, with pushes on and Yap open in two tabs. */
+  const browser = async () => {
+    const tab = await new Client(name).open();
+    tab.send({ t: 'hello', v: 1, login: { name, pin: password }, client: 'web' });
+    const { token } = await tab.next((m) => m.t === 'ready');
+    const tab2 = await new Client(name).open();
+    tab2.send({ t: 'hello', v: 1, token, client: 'web' });
+    await tab2.next((m) => m.t === 'ready');
+    const ua = crypto.createECDH('prime256v1');
+    ua.generateKeys();
+    const endpoint = `http://127.0.0.1:${PUSH_PORT}/push/${rid()}`;
+    tab.send({ t: 'push.subscribe', endpoint, keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(crypto.randomBytes(16)) } });
+    await tab.next((m) => m.t === 'notify');
+    const codes = [0, 0]; // what each tab was closed with
+    [tab, tab2].forEach((c, i) => c.ws.addEventListener('close', (e) => { codes[i] = e.code; }, { once: true }));
+    const closed = async () => {
+      for (let i = 0; i < 20 && codes.includes(0); i++) await new Promise((r) => setTimeout(r, 100));
+      return codes;
+    };
+    return { tab, token, closed, pushes: () => webPushes.filter((p) => endpoint.endsWith(p.path)).length };
+  };
+  let n = 0;
+  /** Mention them: how many pushes each of these browsers got for it. (Signing in alerts the others too: those don't count.) */
+  const mention = async (...browsers) => {
+    await new Promise((r) => setTimeout(r, 500));
+    const before = browsers.map((x) => x.pushes());
+    a.send({ t: 'send', channelId: 'general', body: `@${name} hello ${++n}`, nonce: `po${n}` });
+    await a.next((m) => m.t === 'message' && m.nonce === `po${n}`);
+    await new Promise((r) => setTimeout(r, 900));
+    return browsers.map((x, i) => x.pushes() - before[i]);
+  };
+  const kept = await browser(); // stays signed in until the new password
+  const signedOut = await browser();
+  const revoked = await browser();
+  assert.deepEqual(await mention(kept, signedOut, revoked), [1, 1, 1], 'all three browsers get the first one');
+  signedOut.tab.send({ t: 'account.signout' });
+  assert.deepEqual(await signedOut.closed(), [4001, 4001], 'Sign out closes both of its tabs');
+  first.send({ t: 'account.devices' });
+  const { devices } = await first.next((m) => m.t === 'devices');
+  const id = crypto.createHash('sha256').update(revoked.token).digest('hex').slice(0, 16);
+  assert.ok(devices.some((d) => d.id === id));
+  first.send({ t: 'account.revoke', id });
+  assert.deepEqual(await revoked.closed(), [4001, 4001], 'signed out from another device');
+  assert.deepEqual(await mention(kept, signedOut, revoked), [1, 0, 0], 'only the browser still signed in gets the next one');
+  password = 'marble-canyon-otter-64';
+  first.send({ t: 'account.pin', pin: password, current: TEST_PASSWORD });
+  await first.next((m) => m.t === 'account');
+  assert.deepEqual(await kept.closed(), [4001, 4001]);
+  assert.deepEqual(await mention(kept), [0], 'a new password ends the rest');
+  first.close();
+});
+
 await test('someone starts waiting: the owner and mods get a push (ntfy and browser) saying who invited them; members and quiet hours get none', async () => {
   // Alice (owner): ntfy + a browser. Mo (a mod): pushes on, but it's their quiet hours. Bob (a member): pushes on.
   // (Mo joins first: at most one of these pushes goes out every 2 minutes, and Kit's is the one to check.)
@@ -2497,13 +2554,30 @@ if (ADMIN) {
     again.send({ t: 'delete', id: dupMsg.id });
     assert.equal((await again.next((m) => m.t === 'deleted')).id, dupMsg.id, 'and the real account can delete them');
 
+    // The merged account's devices are the real one's: listed, and signed out with the rest.
+    const dup2 = await new Client(`Dup ${RUN}`);
+    dup2.token = dup.token;
+    const here = new Client(`Real ${RUN}`);
+    here.token = real.token;
+    await here.open();
+    await here.hello();
+    here.send({ t: 'account.devices' });
+    assert.equal((await here.next((m) => m.t === 'devices')).devices.length, 2, 'both devices are listed');
+    const cut = new Promise((r) => again.ws.addEventListener('close', (e) => r(e.code), { once: true }));
+    here.send({ t: 'account.signoutOthers' });
+    assert.equal((await here.next((m) => m.t === 'devices')).devices.length, 1);
+    assert.equal(await cut, 4001, "the merged account's device is signed out");
+    await dup2.open();
+    dup2.send({ t: 'hello', v: 1, token: dup.token, client: 'test' });
+    assert.equal((await dup2.next((m) => m.t === 'error')).code, 'bad_token', 'for good');
+    here.close();
+
     const un = await (await fetch(`${BASE}/api/admin/unmerge-user?alias=${dup.uid}`, { method: 'POST', ...auth })).json();
     assert.equal(un.ok, true);
     await new Promise((r) => setTimeout(r, 300));
-    const back = new Client(`Dup ${RUN}`);
-    back.token = dup.token;
-    await back.open();
-    assert.equal((await back.hello()).uid, dup.uid, 'unmerged: own id again');
+    const back = await new Client(`Dup ${RUN}`).open();
+    back.send({ t: 'hello', v: 1, login: { name: `Dup ${RUN}`, pin: TEST_PASSWORD }, client: 'test' });
+    assert.equal((await back.next((m) => m.t === 'ready')).uid, dup.uid, 'unmerged: own id again');
     back.close();
   });
 }

@@ -159,6 +159,8 @@ with no password gets a temporary one through `member.resetPin`.
   createdAt, lastSeen, scope, current? }] }`; `account.revoke { id }` signs one
   other device out (its sockets close with 4001); `account.signoutOthers` signs
   out every other device, OBS links included. Both reply with `devices`.
+  A device that signed in to an account merged into yours is one of yours:
+  listed, and signed out like the rest (since 2026-12-24).
   `client` is what the device said in `hello` (`obs` for an OBS link);
   `label` is made by the server from `hello.client` and the User-Agent
   ("Yap for iPad", "Chrome on Windows"); if a device later connects with a
@@ -168,7 +170,15 @@ with no password gets a temporary one through `member.resetPin`.
 - **Sign-in alerts:** a name+password sign-in on a new device sends `signin.alert
   { device }` to your other devices (and a push). Clients offer "Sign out
   everywhere else".
-- `account.signout` revokes this device's token and closes the socket.
+- `account.signout` revokes this device's token and closes every socket using
+  it (4001): a browser's other tabs share the token (since 2026-12-24; before,
+  they stayed in until they reconnected).
+- **A signed-out device gets no more browser pushes**, however it was signed out
+  (since 2026-12-24): the server keeps which device each `push.subscribe` came
+  from. One from before then says so when that browser next opens Yap; until
+  then, `account.signoutOthers`, a new password and a reset take it out (so does
+  `account.revoke` of a browser), and a browser that's still signed in sends its
+  own again when it connects. The web also unsubscribes the browser first.
 - Owner/mod: `member.resetPin { uid }` → `pin.reset { uid, pin }`: `pin` is a
   temporary **password** to hand over (three short words and two digits, like
   `maple-river-stone-42`); signing in with it brings up the prompt above. A
@@ -235,7 +245,7 @@ with no password gets a temporary one through `member.resetPin`.
 | `link.remove` | `id` | Any member. → `links`. |
 | `channel.bitrate` | `channelId, bitrate \| null` | Voice quality for everyone in that channel (32k–510k from a fixed list); null = each person's own setting. → `channel`. |
 | `modlog` | | → `modlog` (last 200: who did what to whom; never message text). |
-| `push.subscribe` / `push.unsubscribe` | `endpoint, keys {p256dh, auth}` / `endpoint` | Browser pushes (Web Push, `/sw.js`). The server encrypts per RFC 8291 and signs with VAPID (`VAPID_PRIVATE_JWK` secret; public key in `/api/config` as `push.publicKey`). Pushes follow your push mode (subscribing a new browser with it off turns on pings & mentions; sending the same subscription again leaves the mode alone) and go to ntfy and every browser you subscribed; 404/410 from a push service forgets that browser. A browser push's payload is JSON `{title, body, tag, channelId?, messageId?}`: the ids are there when it's about a message (an @mention, a reply, `all` mode), and tapping it opens that message (`/sw.js` asks an open tab to jump, or opens `/#channel=<id>&message=<id>`). For those pushes, ntfy's click link is that same address. |
+| `push.subscribe` / `push.unsubscribe` | `endpoint, keys {p256dh, auth}` / `endpoint` | Browser pushes (Web Push, `/sw.js`). The server encrypts per RFC 8291 and signs with VAPID (`VAPID_PRIVATE_JWK` secret; public key in `/api/config` as `push.publicKey`). Pushes follow your push mode (subscribing a new browser with it off turns on pings & mentions; sending the same subscription again leaves the mode alone) and go to ntfy and every browser you subscribed; 404/410 from a push service forgets that browser, and so does signing the device out (*Identity*). A browser push's payload is JSON `{title, body, tag, channelId?, messageId?}`: the ids are there when it's about a message (an @mention, a reply, `all` mode), and tapping it opens that message (`/sw.js` asks an open tab to jump, or opens `/#channel=<id>&message=<id>`). For those pushes, ntfy's click link is that same address. |
 | `device.handoff` | | A one-time sign-in pass (5 min; 15 before 2026-10-24) → `device.handoff {token}`. Hello with it as `token`: it's spent and `ready` carries a new lasting token for that device. Used by Add to Home Screen (`/#key=&handoff=&name=`), since home-screen apps don't share Safari's storage, and by the native apps whenever they open the web app (Draw, Space, Watch…: `/#key=&place=&handoff=&name=`; in-app pages add `&embed=1`, which hides the web's own sidebar and header for that tab). A pass that arrives while the browser still has a token is kept and used if that token turns out to be signed out. The web app asks **"Signed in as <name>. Is that you?"** (from `ready`, never the link's `name`) when a link opened in a plain browser tab signs it in to an account it wasn't on: anyone can post a link with their own pass, and what you then wrote would go to their account. "Not me" signs out again. Home Screen apps and `&embed=1` pages don't ask. Limited to 5 at once, then one per 20 s; a refusal comes back as `error {re: 'device.handoff'}`. |
 | `obs.create` / `obs.revoke` | | A listen-only device token for an OBS Browser Source (`/obs#listen=[&only=Name \| &others=1][&overlay=0]`: it follows its account to whichever voice channel it's in (since 2026-11-21; an older link's `&channel=` is ignored); everyone in the call, the link's own account too, from whichever device it's on; just one person; or everyone but its own account. No invite key since 2026-10-24: the token alone opens a socket, *Resetting the main link*, and `/api/ice`; older links carry `key=`, which still works) → `obs.created {token}` / turn all of yours off → `obs.revoked {count}` (their sockets close). A listen-only session may only send `hello`, `voice.join/leave/state` (always muted) and `signal`; it carries `client: "obs"` (apps don't list it in the channel or chime for it) and never gets the main key. Since 2026-11-09 it is only ever sent `ready`, `user`, `session.join`/`session.leave`, `voice`, `signal` and `error` (no chat, typing, pings or settings), and its `ready` has `notify` off with no topic and empty `emojis`, `links`, `sounds` and `hangs`. |
 | `stats` | | Owner/mods: → `stats {chatBytes, mediaBytes, limitBytes}`. |

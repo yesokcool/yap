@@ -132,13 +132,15 @@ export function onPushSubscribe(hub: HubHost, ws: WebSocket, me: Attachment, msg
   }
   // Pages send their subscription again on every connect; only a new one is "turning browser pushes on".
   const known = hub.sql
-    .exec<{ p256dh: string; auth: string }>('SELECT p256dh, auth FROM push_subs WHERE endpoint = ? AND user_id = ?', endpoint, me.uid)
+    .exec<{ p256dh: string; auth: string; token_hash: string | null }>('SELECT p256dh, auth, token_hash FROM push_subs WHERE endpoint = ? AND user_id = ?', endpoint, me.uid)
     .toArray()[0];
   // The same one again writes nothing (row writes are a free-plan budget).
-  if (!known || known.p256dh !== p256dh || known.auth !== auth) {
+  // It goes when the device that sent it signs out (hub-accounts.ts › dropDevices).
+  const device = me.tokenHash ?? null;
+  if (!known || known.p256dh !== p256dh || known.auth !== auth || known.token_hash !== device) {
     hub.sql.exec(
-      'INSERT INTO push_subs (endpoint, user_id, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth',
-      endpoint, me.uid, p256dh, auth, Date.now(),
+      'INSERT INTO push_subs (endpoint, user_id, p256dh, auth, created_at, token_hash) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth, token_hash = excluded.token_hash',
+      endpoint, me.uid, p256dh, auth, Date.now(), device,
     );
   }
   // Turning on browser pushes with pushes off means "pings and mentions".
