@@ -7,6 +7,7 @@ import { youtubeId, clock, WatchParty } from '../web/js/watch.js';
 import { Ducker, DUCK } from '../web/js/duck.js';
 import { tuneOpus } from '../web/js/voice.js';
 import { findMentions } from '../web/js/mentions.js';
+import { fromMatches, markWords, searchTerms } from '../web/js/search-terms.js';
 import { settings, keyProtocols, socketUrl } from '../web/js/settings.js';
 
 const cases = [];
@@ -47,6 +48,28 @@ t('clip: cut at a word, one ellipsis, never "end.…"', () => {
   assert.equal(clip('the cafe at the far end. Then back', 24), 'the cafe at the far end…');
   assert.equal(clip('supercalifragilistic', 10), 'supercalif…');
   assert.equal(clip('123456789😀 and more', 10), '123456789…', 'never half an emoji');
+});
+t('search: words, phrases in quotes, from: and has:', () => {
+  const none = { words: [], from: [], has: [] };
+  assert.deepEqual(searchTerms('  Hello  WORLD '), { ...none, words: ['hello', 'world'] });
+  assert.deepEqual(searchTerms('"far end" cafe'), { ...none, words: ['far end', 'cafe'] });
+  assert.deepEqual(searchTerms('cafe "far en'), { ...none, words: ['cafe', 'far en'] }, 'a phrase still being typed');
+  assert.deepEqual(searchTerms('a 27" monitor'), { ...none, words: ['a', '27', 'monitor'] });
+  assert.deepEqual(searchTerms('from:ben From:"Sam Lee" has:pictures HAS:gif has:"link" has:cheese'), { ...none, from: ['ben', 'Sam Lee'], has: ['image', 'gif', 'link'] });
+  assert.deepEqual(searchTerms('from: from:"Sam L'), { ...none, from: ['Sam L'] }, 'a name still being typed');
+  assert.deepEqual(searchTerms('École ПРИВЕТ'), { ...none, words: ['école', 'привет'] });
+  assert.deepEqual(searchTerms('"" "'), none);
+  assert.deepEqual(searchTerms(undefined), none);
+  assert.ok(fromMatches('sam l', 'Sam Lee') && !fromMatches('lee', 'Sam Lee') && !fromMatches('x', undefined));
+});
+t('search results: every word marked once, never inside a tag or an entity', () => {
+  assert.equal(markWords('good morning', ['good', 'm']), '<mark>good</mark> <mark>m</mark>orning');
+  assert.equal(markWords('a dark mark', ['a', 'mark']), '<mark>a</mark> d<mark>a</mark>rk <mark>mark</mark>');
+  assert.equal(markWords(esc('I am <here> & "there"'), ['am', 'lt', 'q']), 'I <mark>am</mark> &lt;here&gt; &amp; &quot;there&quot;');
+  assert.equal(markWords(esc('you & me'), ['& me']), 'you <mark>&amp; me</mark>');
+  assert.equal(markWords(esc("don't (really)"), ["don't", '(r']), '<mark>don&#39;t</mark> <mark>(r</mark>eally)');
+  assert.equal(markWords('Привет, École', ['привет', 'école']), '<mark>Привет</mark>, <mark>École</mark>');
+  assert.equal(markWords('as it was', []), 'as it was');
 });
 t('mentions: longest name wins, not inside words or emails', () => {
   assert.match(renderBody('hi @Sam Lee!', ['Sam', 'Sam Lee']), /<span class="mention">@Sam Lee<\/span>!/);

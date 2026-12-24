@@ -100,7 +100,7 @@ export function onDeleted({ id, channelId }) {
   state.expanded.delete(id);
   if (state.search.results.some((m) => m.id === id)) {
     state.search.results = state.search.results.filter((m) => m.id !== id);
-    if ($('search-dialog').open && !state.search.pending) renderResultList($('search-results'), state.search.results, { q: state.search.q });
+    if ($('search-dialog').open && !state.search.pending) renderResultList($('search-results'), state.search.results, { q: state.search.q, here: state.search.here });
   }
   if ($('pins-dialog').open && state.pinsChannel === channelId) {
     $('pins-list').querySelector(`[data-action="open-result"][data-id="${CSS.escape(id)}"]`)?.closest('li')?.remove();

@@ -1024,6 +1024,23 @@ await test('search finds a message and jumps to it; pins show up for everyone', 
   await b.click('#search-form input[value=here]');
   await b.fill('#search-input', word);
   await b.waitForSelector(`#search-results .result-text mark:text("${word}")`, { timeout: 5000 });
+  // A second word marks too, and never inside the first one's tags.
+  await b.fill('#search-input', `${word} a`);
+  await b.waitForFunction((w) => {
+    const text = document.querySelector('#search-results .result-text');
+    return text?.querySelectorAll('mark').length > 1 && !text.textContent.includes('mark>') && text.textContent.includes(w);
+  }, word, { timeout: 5000 });
+  await b.fill('#search-input', word);
+  await b.waitForFunction(() => document.querySelectorAll('#search-results .result-text mark').length === 1, null, { timeout: 5000 });
+  // Searching faster than the server allows waits its turn; it never stays on “Searching…”.
+  for (let i = 0; i < 9; i++) {
+    await b.fill('#search-input', `${word} ${'tart'.slice(0, (i % 4) + 1)}`);
+    await b.press('#search-input', 'Enter');
+  }
+  await b.fill('#search-input', word);
+  await b.press('#search-input', 'Enter');
+  await b.waitForSelector('#search-results li:has-text("Searching")', { timeout: 1000 });
+  await b.waitForFunction(() => document.querySelectorAll('#search-results .result-text mark').length === 1, null, { timeout: 8000 });
   await b.screenshot({ path: path.join(OUT, 'desktop-search.png') });
   await b.click('#search-results [data-action="open-result"]');
   await b.waitForSelector('.msg.flash', { timeout: 5000 });

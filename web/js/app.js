@@ -26,7 +26,7 @@ import { askDelete, bindComposer, cancelEdit, cancelReply, clearStaged, deleteMe
 import { openMemberMenu, openPeople, renderMembers } from './app/people.js';
 import { addToHomeScreen, bindPinDialog, bindWelcome, isStandalone, onHelloError, passwordLater, renderAccountBars, renderDevices, renderHomeBar, showPinDialog, showWelcome, startOver, toggleReveal } from './app/account.js';
 import { askUnlock, bindVaultDialog, forgetSealedImages, showVaultDialog, syncVault } from './app/personal.js';
-import { bindSearch, onSearchResults, openSearch, openSwitcher, renderResultList, runSearch } from './app/search.js';
+import { bindSearch, onSearchError, onSearchResults, openSearch, openSwitcher, renderResultList, runSearch } from './app/search.js';
 import { doodlePad, markAllRead, onUnreadCounts, openCatchup, openDoodle, openPicture, openShelf, openSoundboard, renderHangs, renderShelf, requestUnreadCounts, sendQuiet, setAway, soundboard, viewDoodle } from './app/extras.js';
 import { bindCallReport, callNote, callSettingsChanged, copyCallReport } from './app/call-report-ui.js';
 import { HIGH_BITRATE, bindKey, bindSettings, bindingKey, clearPushToMute, copyInvite, copyMainLink, hearYourself, onMainKey, openSettings, renderAvatarSettings, renderAwaySettings, renderChimeSettings, renderInvites, renderModLog, renderNotifySettings, renderObsLink, renderStorage, showingAll, startMicTest } from './app/settings-ui.js';
@@ -500,6 +500,7 @@ function handle(msg) {
       if (msg.code === 'pending') return;
       if (msg.re === 'hello') return onHelloError(msg);
       if (msg.re === 'send') return onSendError(msg);
+      if (msg.re === 'search') return onSearchError(msg);
       if (msg.re === 'invite.resetMain') state.resettingMain = false;
       if (msg.re === 'channel.create') state.awaitingChannel = null;
       if (msg.re === 'account.pin') {

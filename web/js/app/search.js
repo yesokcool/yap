@@ -2,6 +2,7 @@
 
 import { settings } from '../settings.js';
 import { esc, plainHtml, clip } from '../format.js';
+import { fromMatches, markWords, searchTerms } from '../search-terms.js';
 import { QuickSwitcher } from '../switcher.js';
 import { decryptNote, isEncryptedNote } from '../vault.js';
 import { $, conn, noHover, state } from './state.js';
@@ -13,6 +14,7 @@ import { openCatchup, openShelf } from './extras.js';
 import { openSettings } from './settings-ui.js';
 
 let switcher = null;
+let again = null; // a search the server was too busy for, asked again
 
 // ── Search and pins ───────────────────────────────────────────────────────
 
@@ -27,6 +29,7 @@ export function openSearch() {
 }
 
 export function runSearch() {
+  clearTimeout(again);
   const q = $('search-input').value.trim();
   const form = $('search-form');
   const here = form.scope.value === 'here';
@@ -36,14 +39,28 @@ export function runSearch() {
   conn?.send({ t: 'search', q, ...(here ? { channelId: settings.channel } : {}) });
 }
 
+/** Typing with pauses can search faster than the server allows: ask again in a
+ *  moment instead of leaving “Searching…” up. Anything else is said there. */
+export function onSearchError(msg) {
+  if (!state.search.pending) return;
+  clearTimeout(again);
+  if (msg.code === 'slow_down') {
+    again = setTimeout(() => $('search-dialog').open && state.search.pending && runSearch(), 2100);
+    return;
+  }
+  state.search.pending = false;
+  $('search-results').innerHTML = `<li class="muted">${esc(msg.message)}</li>`;
+}
+
 /** Server results, plus (when unlocked) your encrypted notes searched right here. */
 export async function onSearchResults(msg) {
   if (msg.q !== state.search.q) return;
   let results = msg.messages;
   const personal = `p_${settings.uid}`;
   if (state.vault.key && (!state.search.here || settings.channel === personal)) {
-    const words = msg.q.toLowerCase().split(/\s+/).filter((w) => w && !/^(from|has):/.test(w));
-    if (words.length) {
+    const { words, from, has } = searchTerms(msg.q);
+    // The notes are all yours, so from:someone else finds none of them.
+    if ((words.length || from.length || has.length) && from.every((f) => fromMatches(f, state.users.get(settings.uid)?.name))) {
       if (!state.history.has(personal)) {
         state.history.set(personal, { messages: [], hasMore: true, loading: true, mode: 'latest' });
         const first = new Promise((r) => (state.history.get(personal).waiters = [r]));
@@ -60,7 +77,8 @@ export async function onSearchResults(msg) {
           if (note) state.notes.set(m.body, note);
         }
         const text = (note?.text ?? '').toLowerCase();
-        if (note && words.every((w) => text.includes(w))) notes.push(m);
+        const holds = { image: note?.image, gif: note?.gif, link: text.includes('http') };
+        if (note && words.every((w) => text.includes(w)) && has.every((what) => holds[what])) notes.push(m);
       }
       results = [...results, ...notes].sort((a, b) => b.ts - a.ts).slice(0, 60);
     }
@@ -74,9 +92,7 @@ export async function onSearchResults(msg) {
 
 /** One line per message: where · who · when, then the text with matches marked. */
 export function renderResultList(list, messages, { q = '', pins = false, here = false }) {
-  const words = q.toLowerCase().split(/\s+/).filter((w) => w && !/^(from|has):/.test(w)).map((w) => w.replace(/^"|"$/g, ''));
-  const safe = words.filter((w) => !/^(?:amp|lt|gt|quot|#39|#?\d*;?)$/.test(w)); // never split an HTML entity
-  const mark = (html) => safe.reduce((out, w) => out.replace(new RegExp(`(${esc(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi'), '<mark>$1</mark>'), html);
+  const { words } = searchTerms(q);
   list.innerHTML = messages.map((m) => {
     const who = state.users.get(m.uid);
     const where = state.channels.get(m.channelId)?.name ?? 'Personal space';
@@ -89,7 +105,7 @@ export function renderResultList(list, messages, { q = '', pins = false, here = 
         const at = Math.max(0, (words.map((w) => lower.indexOf(w)).filter((i) => i >= 0).sort((a, b) => a - b)[0] ?? 0) - 50);
         return (at ? '…' : '') + clip(plain.slice(at), 220);
       },
-      mark,
+      mark: (html) => markWords(html, words),
     });
     const extra = m.image ? '📷 ' : m.gif ? 'GIF ' : '';
     return `

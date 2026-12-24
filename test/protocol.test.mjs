@@ -1684,6 +1684,18 @@ await test('search: words, from:, has:, one channel or everywhere; encrypted not
   assert.equal((await a.next((m) => m.t === 'search.results')).messages.length, 2);
   a.send({ t: 'search', q: '100%_' });
   assert.ok(Array.isArray((await a.next((m) => m.t === 'search.results')).messages), 'LIKE wildcards are escaped');
+  // Letters beyond A to Z in any case too (SQLite's own lower() only knows those), and a phrase stays together.
+  a.send({ t: 'send', channelId: 'general', body: `École ${tag} ПРИВЕТ всем`, nonce: 's4' });
+  const accented = (await a.next((m) => m.t === 'message' && m.nonce === 's4')).message;
+  for (const q of [`${tag} École`, `${tag} école`, `${tag} "привет ВСЕМ"`]) {
+    await new Promise((r) => setTimeout(r, 2100));
+    a.send({ t: 'search', q });
+    assert.deepEqual((await a.next((m) => m.t === 'search.results')).messages.map((m) => m.id), [accented.id], q);
+  }
+  await new Promise((r) => setTimeout(r, 2100));
+  a.send({ t: 'search', q: `${tag} ÀÀÀÀÀ` });
+  assert.equal((await a.next((m) => m.t === 'search.results')).messages.length, 0, 'an accented letter is not just any letter');
+  await new Promise((r) => setTimeout(r, 2100));
   a.send({ t: 'search', q: tag, channelId: `p_${b.uid}` });
   assert.equal((await a.next((m) => m.t === 'error' && m.re === 'search')).code, 'no_channel');
 });

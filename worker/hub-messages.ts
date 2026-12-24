@@ -2,6 +2,7 @@
 // polls, search, pins, the media shelf, catch-up counts, and sealing old
 // Personal-space notes.
 import { findMentions } from '../web/js/mentions.js';
+import { fromMatches, searchTerms } from '../web/js/search-terms.js';
 import type { Attachment } from './attachment';
 import { MESSAGE_COLUMNS, toMessage, type MessageExtra, type MessageRow } from './rows';
 import { cleanPoll, doodleId, rollDice } from './extras';
@@ -346,50 +347,39 @@ function pollVotes(hub: HubHost, id: string, options: number): string[][] {
 }
 
 /**
- * Plain-text search, newest first. Words must all appear; `from:Name` and
- * `has:image|gif|link` narrow it. A LIKE scan is fine at friend-group size.
+ * Plain-text search, newest first (what the words mean: web/js/search-terms.js,
+ * shared with the page). A LIKE scan is fine at friend-group size.
  */
 export function onSearch(hub: HubHost, ws: WebSocket, me: Attachment, msg: Extract<ClientMessage, { t: 'search' }>) {
   const q = String(msg.q ?? '').slice(0, 200);
-  const where: string[] = ['deleted_at IS NULL', "body NOT LIKE 'e1:%'"];
-  const args: (string | number)[] = [];
+  const found = (messages: Message[]) => hub.send(ws, { t: 'search.results', q, channelId: msg.channelId, messages });
   const readable = hub.readableChannels(me);
   const scope = typeof msg.channelId === 'string' && msg.channelId ? [msg.channelId].filter((c) => readable.includes(c)) : readable;
   if (!scope.length) throw new ClientError('no_channel', 'That channel does not exist.');
-  where.push(`channel_id IN (${scope.map(() => '?').join(',')})`);
-  args.push(...scope);
-  let words = 0;
-  for (const token of q.match(/(?:[^\s"]+|"[^"]*")+/g) ?? []) {
-    const [, key, value] = token.match(/^(from|has):(.+)$/i) ?? [];
-    if (key?.toLowerCase() === 'from') {
-      const name = value.replace(/^"|"$/g, '');
-      const ids = hub.users().filter((u) => u.name.toLowerCase().startsWith(name.toLowerCase())).map((u) => u.id);
-      const all = [...ids, ...hub.sql.exec<{ alias: string }>('SELECT alias FROM user_aliases').toArray().filter((a) => ids.includes(hub.canonical(a.alias))).map((a) => a.alias)];
-      if (!all.length) return hub.send(ws, { t: 'search.results', q, channelId: msg.channelId, messages: [] });
-      where.push(`user_id IN (${all.map(() => '?').join(',')})`);
-      args.push(...all);
-    } else if (key?.toLowerCase() === 'has') {
-      const what = value.toLowerCase();
-      if (what.startsWith('image') || what.startsWith('picture')) where.push('image IS NOT NULL');
-      else if (what.startsWith('gif')) where.push('gif IS NOT NULL');
-      else if (what.startsWith('link')) where.push("body LIKE '%http%'");
-    } else {
-      const word = token.replace(/^"|"$/g, '').toLowerCase();
-      if (!word) continue;
-      where.push("lower(body) LIKE ? ESCAPE '\\'");
-      args.push(`%${word.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
-      words++;
-    }
+  const { words, from, has } = searchTerms(q);
+  if (!words.length && !from.length && !has.length) return found([]);
+  const where: string[] = ['deleted_at IS NULL', "body NOT LIKE 'e1:%'", `channel_id IN (${scope.map(() => '?').join(',')})`];
+  const args: (string | number)[] = [...scope];
+  for (const name of from) {
+    const ids = hub.users().filter((u) => fromMatches(name, u.name)).map((u) => u.id);
+    const all = [...ids, ...hub.sql.exec<{ alias: string }>('SELECT alias FROM user_aliases').toArray().filter((a) => ids.includes(hub.canonical(a.alias))).map((a) => a.alias)];
+    if (!all.length) return found([]);
+    where.push(`user_id IN (${all.map(() => '?').join(',')})`);
+    args.push(...all);
   }
-  if (where.length === 3 && !words) return hub.send(ws, { t: 'search.results', q, channelId: msg.channelId, messages: [] });
-  const rows = hub.sql
-    .exec<MessageRow>(
-      `SELECT ${MESSAGE_COLUMNS} FROM messages
-       WHERE ${where.join(' AND ')} ORDER BY ts DESC LIMIT 50`,
-      ...args,
-    )
-    .toArray();
-  hub.send(ws, { t: 'search.results', q, channelId: msg.channelId, messages: present(hub, rows) });
+  for (const what of has) where.push(what === 'link' ? "body LIKE '%http%'" : `${what} IS NOT NULL`);
+  for (const word of words) {
+    // SQLite only knows that A is a: any other letter is let through here
+    // ("_" is one character) and compared below, so "École" and "ПРИВЕТ" are found.
+    where.push("body LIKE ? ESCAPE '\\'");
+    args.push(`%${[...word].map((c) => (c > '\x7f' ? '_' : /[\\%_]/.test(c) ? `\\${c}` : c)).join('')}%`);
+  }
+  const rows: MessageRow[] = [];
+  for (const row of hub.sql.exec<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM messages WHERE ${where.join(' AND ')} ORDER BY ts DESC`, ...args)) {
+    const body = row.body.toLowerCase();
+    if (words.every((w) => body.includes(w)) && rows.push(row) === 50) break;
+  }
+  found(present(hub, rows));
 }
 
 export function onPin(hub: HubHost, me: Attachment, msg: Extract<ClientMessage, { t: 'pin' }>) {
