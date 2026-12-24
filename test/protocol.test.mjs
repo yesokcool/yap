@@ -1766,11 +1766,11 @@ await test('search: words, from:, has:, one channel or everywhere; encrypted not
   await new Promise((r) => setTimeout(r, 2100));
   // The database refuses a pattern over 50 bytes, and more than 100 things to match on at once.
   const link = `https://example.com/${tag}/a-long-path_with-100%25-of-it/and-then-some-more`;
-  a.send({ t: 'send', channelId: 'general', body: `see ${link} for the plan`, nonce: 'srlong' });
+  a.send({ t: 'send', channelId: 'general', body: `see ${link} for the plan ψ ω ξ φ`, nonce: 'srlong' });
   const long = (await a.next((m) => m.t === 'message' && m.nonce === 'srlong')).message;
-  a.send({ t: 'send', channelId: 'general', body: `see ${link.slice(0, -4)}less for the plan`, nonce: 'srlong2' });
+  a.send({ t: 'send', channelId: 'general', body: `see ${link.slice(0, -4)}less for the plan ψ ω ξ φ`, nonce: 'srlong2' });
   await a.next((m) => m.t === 'message' && m.nonce === 'srlong2');
-  const letters = `${tag} ${Array.from({ length: 90 }, (_, i) => 'planse'[i % 6]).join(' ')}`;
+  const letters = `${tag} ${Array.from({ length: 90 }, (_, i) => 'ψωξφ'[i % 4]).join(' ')}`; // (letters no random tag has)
   for (const [q, n] of [[link, 1], [`"see ${link} for the plan"`, 1], [`"see ${link} for`, 1], [`"${link} for a plan"`, 0], [letters, 2]]) {
     await new Promise((r) => setTimeout(r, 2100));
     a.send({ t: 'search', q });

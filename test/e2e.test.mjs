@@ -1970,14 +1970,17 @@ await test('Settings › Voice › Mic volume: 100 % sends what the mic gives, 5
       return buf.reduce((s, x) => s + x * x, 0);
     };
     const windowMs = (size / ctx.sampleRate) * 1000;
+    // The meter (the gate's own level, every 20 ms), over the same seconds: from the start of the
+    // first window to the end of the last. (0.7 s later, a swell in one and not the other was 3 dB.)
+    const meter = [];
+    let heard = 0;
+    const reading = setInterval(() => meter.push(10 ** (yap.voice.localDb / 10)), 20);
     await new Promise((r) => setTimeout(r, windowMs));
     let micSum = 0;
     let sentSum = 0;
     let windows = 0;
-    // The meter (the gate's own level, every 20 ms), over the same seconds.
-    const meter = [];
-    const reading = setInterval(() => meter.push(10 ** (yap.voice.localDb / 10)), 20);
     for (const end = performance.now() + 4000; performance.now() < end; windows++) {
+      heard = meter.length;
       micSum += energy(mic);
       sentSum += energy(sent);
       await new Promise((r) => setTimeout(r, windowMs));
@@ -1985,7 +1988,7 @@ await test('Settings › Voice › Mic volume: 100 % sends what the mic gives, 5
     clearInterval(reading);
     ctx.close();
     const micPower = micSum / (windows * size);
-    return { sent: 10 * Math.log10(sentSum / micSum), meter: 10 * Math.log10(meter.reduce((s, p) => s + p, 0) / meter.length / micPower) };
+    return { sent: 10 * Math.log10(sentSum / micSum), meter: 10 * Math.log10(meter.slice(0, heard).reduce((s, p) => s + p, 0) / heard / micPower) };
   });
   const setVolume = (pct) => a.evaluate((v) => {
     const slider = document.querySelector('#settings-form [name=micVolume]');
