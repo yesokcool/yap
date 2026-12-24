@@ -2,7 +2,7 @@
 // password" prompt), your devices, sign-in alerts, starting over from the
 // waiting room, and Add to Home Screen.
 
-import { settings, save, keyProtocols, socketUrl } from '../settings.js';
+import { settings, save, savedToken, keyProtocols, socketUrl } from '../settings.js';
 import { esc, formatTime } from '../format.js';
 import { applySignInLink, checkKey, parseKey, sendHello, start } from '../app.js';
 import { $, coarsePointer, conn, state } from './state.js';
@@ -30,6 +30,12 @@ export function onHelloError(msg) {
     if (state.spareHandoff.ask) state.linkSignIn = { was: settings.uid };
     save({ token: state.spareHandoff.pass });
     state.spareHandoff = null;
+    return sendHello();
+  }
+  // Signed out here and in again in another tab since: use that sign-in, don't wipe it.
+  const elsewhere = msg.code === 'bad_token' ? savedToken() : '';
+  if (elsewhere && elsewhere !== settings.token) {
+    save({ token: elsewhere });
     return sendHello();
   }
   const tried = state.helloPayload;

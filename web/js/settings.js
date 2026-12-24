@@ -50,15 +50,19 @@ const DEFAULTS = {
   theme: 'dark', // dark | light | system
 };
 
-function load() {
+/** What's saved right now (another tab may have changed it since this one looked), or null: nothing, or no storage. */
+function stored() {
   try {
-    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) || '{}') };
+    return JSON.parse(localStorage.getItem(KEY) || 'null');
   } catch {
-    return { ...DEFAULTS };
+    return null;
   }
 }
 
-export const settings = load();
+const atStart = stored();
+export const settings = { ...DEFAULTS, ...atStart };
+/** Each setting as this tab last read or saved it (JSON): what's different now is this tab's own change. */
+const known = new Map(Object.entries(atStart ?? {}).map(([k, v]) => [k, JSON.stringify(v)]));
 
 // Before the 3-way choice there was one switch: on = everything, off = mentions only.
 if (!settings.desktopNotify) settings.desktopNotify = settings.notifications ? 'all' : 'mentions';
@@ -97,10 +101,45 @@ export const keyProtocols = (key = settings.key) => (/^[A-Za-z0-9_-]+$/.test(key
 export const socketUrl = (key = settings.key) =>
   `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws${!key || keyProtocols(key).length > 1 ? '' : `?key=${encodeURIComponent(key)}`}`;
 
+/** The later of two read marks for every channel: a mark never moves back. */
+const laterReads = (a, b) => {
+  const out = { ...a };
+  for (const [id, ts] of Object.entries(b ?? {})) out[id] = Math.max(out[id] ?? 0, ts);
+  return out;
+};
+
+/**
+ * Change settings and save them. Other tabs share the storage but not this
+ * object, so only what this tab changed is written over what's there: a tab
+ * left open since yesterday used to put its own copy back with every message
+ * it read, and another tab's settings and read marks were gone.
+ */
 export function save(patch = {}) {
   Object.assign(settings, patch);
+  const now = stored();
+  settings.lastRead = laterReads(settings.lastRead, now?.lastRead);
+  const out = { ...(now ?? settings) };
+  for (const k of new Set([...known.keys(), ...Object.keys(settings)])) {
+    const json = JSON.stringify(settings[k]);
+    if (json === known.get(k)) continue;
+    if (json === undefined) delete out[k];
+    else out[k] = settings[k];
+    known.set(k, json);
+  }
+  out.lastRead = settings.lastRead;
   try {
-    localStorage.setItem(KEY, JSON.stringify(settings));
+    localStorage.setItem(KEY, JSON.stringify(out));
   } catch {}
 }
 save();
+
+/** The device token saved in this browser, by whichever tab signed in last ('' = signed out). */
+export const savedToken = () => stored()?.token ?? '';
+
+/** Another tab saved: what was read there is read here. True when that changed anything. */
+export function adoptReads() {
+  const before = JSON.stringify(settings.lastRead);
+  settings.lastRead = laterReads(settings.lastRead, stored()?.lastRead);
+  known.set('lastRead', JSON.stringify(settings.lastRead));
+  return known.get('lastRead') !== before;
+}

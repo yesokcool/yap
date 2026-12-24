@@ -3,7 +3,7 @@
 // use (voice.js, draw.js, space.js, watch.js…) are next to this file.
 
 import { Connection } from './conn.js';
-import { settings, save, api, keyProtocols, socketUrl } from './settings.js';
+import { settings, adoptReads, save, api, keyProtocols, socketUrl } from './settings.js';
 import { sounds, playChime, makeClip } from './sounds.js';
 import { icon, hydrateIcons } from './icons.js';
 import { esc } from './format.js';
@@ -849,6 +849,12 @@ function bindUi() {
 
   document.addEventListener('visibilitychange', () => {
     if (reading(settings.channel)) markRead(settings.channel);
+    updateTitle();
+  });
+  // Another tab saved: what you read there isn't unread here.
+  addEventListener('storage', (e) => {
+    if (e.key !== 'yap.settings' || !adoptReads()) return;
+    renderChannels();
     updateTitle();
   });
 
