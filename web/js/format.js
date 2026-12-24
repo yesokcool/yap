@@ -27,16 +27,19 @@ function mentionRegex(names) {
 export function renderBody(text, names = []) {
   const slots = [];
   const keep = (html) => `${slots.push(html) - 1}`;
-  let s = esc(text);
+  let s = esc(text).replace(/[\ue000-\ue003]/g, ''); // (this function's own marks, if someone typed them)
   s = s.replace(/```(?:[\w+-]*\n)?([\s\S]*?)```/g, (_, code) => keep(`<pre><code>${code.replace(/^\n+|\n+$/g, '')}</code></pre>`));
   s = s.replace(/`([^`\n]+)`/g, (_, code) => keep(`<code>${code}</code>`));
   // Custom emoji tokens <:name:id> (escaped by now). Images come only from our own /emoji/.
   s = s.replace(/&lt;:([A-Za-z0-9_]{2,32}):([a-f0-9]{32})&gt;/g, (_, name, id) =>
     keep(`<img class="emoji" src="/emoji/${id}" alt=":${name}:" title=":${name}:" draggable="false" loading="lazy">`));
-  s = s.replace(/\bhttps?:\/\/[^\s<]+/g, (url) => {
-    const trail = url.match(/(?:[).,!?;:]|&#39;|&quot;)+$/)?.[0] ?? '';
-    const href = trail ? url.slice(0, -trail.length) : url;
-    return keep(`<a href="${href}" target="_blank" rel="noopener noreferrer">${href}</a>`) + trail;
+  // Spoilers: marked before links are found, so one that ends in a link is closed by its || and not swallowed.
+  s = s.replace(SPOILER, '\ue002$1\ue003');
+  s = s.replace(/\bhttps?:\/\/(?:(?!&[lg]t;)[^\s<\ue000-\ue003])+/g, (run) => {
+    const raw = unesc(run);
+    const url = trimLink(raw);
+    const href = esc(url);
+    return keep(`<a href="${href}" target="_blank" rel="noopener noreferrer">${href}</a>`) + esc(raw.slice(url.length));
   });
   // @mentions (after links, so "@name" inside a URL stays part of the link)
   const mentionRe = mentionRegex(names);
@@ -45,11 +48,31 @@ export function renderBody(text, names = []) {
   s = s.replace(/(^|[^*\w])\*(?=\S)([^*\n]*?\S)\*(?![*\w])/g, '$1<em>$2</em>');
   s = s.replace(/(^|[^_\w])_(?=\S)([^_\n]*?\S)_(?![_\w])/g, '$1<em>$2</em>');
   s = s.replace(/~~(?=\S)([\s\S]*?\S)~~/g, '<s>$1</s>');
-  // Spoilers: hidden until clicked (per message; nothing remembered).
-  s = s.replace(SPOILER, '<span class="spoiler" data-action="reveal-spoiler" role="button" tabindex="0" title="Spoiler — click to show">$1</span>');
+  // Hidden until clicked (per message; nothing remembered).
+  s = s.replace(/\ue002([^\ue003]*)\ue003/g, '<span class="spoiler" data-action="reveal-spoiler" role="button" tabindex="0" title="Spoiler — click to show">$1</span>');
   s = s.replace(/^&gt; ?(.*)$/gm, '<span class="quote">$1</span>');
   s = s.replace(/\n/g, '<br>');
   return s.replace(/(\d+)/g, (_, i) => slots[i] ?? '');
+}
+
+const UNESC = Object.fromEntries(Object.entries(ESC).map(([c, entity]) => [entity, c]));
+const unesc = (html) => html.replace(/&(?:amp|lt|gt|quot|#39);/g, (e) => UNESC[e]);
+
+/**
+ * Where the link ends in a run of text that starts with http(s)://. What
+ * closes the sentence or the formatting around it isn't part of it: ".", ",",
+ * quotes, the ** of **https://…**, and a ")" with no "(" in the link (so
+ * "(see https://a.com)" loses it and …/wiki/Yap_(app) keeps it).
+ */
+function trimLink(run) {
+  let end = run.length;
+  let unopened = run.split(')').length - run.split('(').length;
+  for (; end > 0; end--) {
+    const last = run[end - 1];
+    if (last === ')' ? unopened-- <= 0 : !'.,!?;:\'"*~'.includes(last)) break;
+  }
+  const url = run.slice(0, end);
+  return /^https?:\/\/./.test(url) ? url : run;
 }
 
 const SPOILER = /\|\|((?:(?!\|\|)[^\n])+)\|\|/g;
@@ -74,8 +97,11 @@ export function plainText(text, { line = false } = {}) {
   s = s.replace(/```(?:[\w+-]*\n)?([\s\S]*?)```/g, (_, code) => keep(code.replace(/^\n+|\n+$/g, '')));
   s = s.replace(/`([^`\n]+)`/g, (_, code) => keep(code));
   s = s.replace(CUSTOM_EMOJI, (_, name) => keep(`:${name}:`));
-  s = s.replace(/\bhttps?:\/\/[^\s<]+/g, (url) => keep(url));
-  s = s.replace(SPOILER, '▒▒▒');
+  s = s.replace(SPOILER, '▒▒▒'); // (before links: one that ends a spoiler would take its || along and show)
+  s = s.replace(/\bhttps?:\/\/[^\s<>\ue000\ue001]+/g, (run) => {
+    const url = trimLink(run);
+    return keep(url) + run.slice(url.length);
+  });
   s = s.replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, '$1');
   s = s.replace(/__(?=\S)([\s\S]*?\S)__/g, '$1');
   s = s.replace(/(^|[^*\w])\*(?=\S)([^*\n]*?\S)\*(?![*\w])/g, '$1$2');

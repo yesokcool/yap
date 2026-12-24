@@ -604,11 +604,19 @@ additive: older clients ignore the new message types and fields (they show
 `/roll` results and poll questions as plain text, doodle reactions as a
 `<d:…>` token).
 
+### Links in messages (client only)
+A bare `http(s)://…` runs up to a space, `<`, `>` or the `||` that closes a
+spoiler. What closes the sentence or the formatting around it isn't part of it:
+`. , ! ? ; : ' "`, `*` and `~`, and (on the web since 2026-12-24) a `)` with no
+`(` in the link, so `…/wiki/Yap_(island)` is whole.
+
 ### Spoilers (client only)
 `||like this||` in a message body is a spoiler: drawn as a solid block that
 reveals on tap/click (per message, not remembered). Works inside replies,
 search results, pins and quotes. Pushes say `▒▒▒` instead of the text.
-Unclosed `||` is plain text. Not inside code spans.
+Unclosed `||` is plain text. Not inside code spans. Find spoilers before links:
+one that ends in a link (`||https://…||`) is a spoiler like any other (the web
+and the pushes showed it in the clear until 2026-12-24).
 
 ### YouTube links → Watch together (client only)
 A message whose body has a YouTube link (`youtube.com/watch?v=ID`,

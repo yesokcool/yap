@@ -21,6 +21,24 @@ t('links: only http(s), trailing punctuation left outside', () => {
   assert.match(renderBody('go to https://a.com/x?y=1&z=2.'), /<a href="https:\/\/a\.com\/x\?y=1&amp;z=2" [^>]*>https:\/\/a\.com\/x\?y=1&amp;z=2<\/a>\.$/);
   assert.doesNotMatch(renderBody('javascript:alert(1)'), /<a /);
 });
+t('links: end at a spoiler, at formatting marks and at < or >; brackets that are part of one stay', () => {
+  const link = (url) => `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`;
+  const spoiler = (html) => `<span class="spoiler" data-action="reveal-spoiler" role="button" tabindex="0" title="Spoiler — click to show">${html}</span>`;
+  const url = 'https://a.com/x?y=1&z=2';
+  assert.equal(renderBody(`the ending: ||${url}||`), `the ending: ${spoiler(link(url))}`);
+  assert.equal(renderBody(`||${url}|| and ||https://b.com||`), `${spoiler(link(url))} and ${spoiler(link('https://b.com'))}`);
+  assert.equal(renderBody('||a **b** `c||d` e||'), spoiler('a <strong>b</strong> <code>c||d</code> e'));
+  assert.equal(renderBody('https://a.com/a||b'), link('https://a.com/a||b'), 'a lone || is no spoiler');
+  assert.equal(renderBody(`**${url}**`), `<strong>${link(url)}</strong>`);
+  assert.equal(renderBody(`*${url}* ~~${url}~~`), `<em>${link(url)}</em> <s>${link(url)}</s>`);
+  assert.equal(renderBody(`<${url}>, "${url}"`), `&lt;${link(url)}&gt;, &quot;${link(url)}&quot;`);
+  assert.equal(renderBody('see (https://en.wikipedia.org/wiki/Yap_(island)).'), `see (${link('https://en.wikipedia.org/wiki/Yap_(island)')}).`);
+  assert.equal(renderBody('https://a.com/?q&'), link('https://a.com/?q&'));
+  assert.equal(renderBody('\ue003</b>\ue002x\ue003'), '&lt;/b&gt;x', "typed private-use characters aren't marks");
+  const long = `https://a.com/${')'.repeat(40_000)}`;
+  const started = Date.now();
+  assert.ok(renderBody(long).startsWith(link('https://a.com/')) && Date.now() - started < 500, 'a silly one is quick');
+});
 t('an @name inside a URL stays part of the link (review finding)', () => {
   const html = renderBody('https://youtube.com/@Sam', ['Sam']);
   assert.equal(html, '<a href="https://youtube.com/@Sam" target="_blank" rel="noopener noreferrer">https://youtube.com/@Sam</a>');
@@ -32,6 +50,8 @@ t('plainText: snippets drop the formatting marks, keep the words', () => {
   assert.equal(plainText('> quoted\nreply', { line: true }), 'quoted reply');
   assert.equal(plainText('see https://a.com/x_y_z and _this_'), 'see https://a.com/x_y_z and this');
   assert.equal(plainText('the ending: ||the dog lives|| 🐶'), 'the ending: ▒▒▒ 🐶');
+  assert.equal(plainText('the ending: ||https://a.com/it_was_him|| 🐶'), 'the ending: ▒▒▒ 🐶', 'one that ends in a link (in phone pushes too)');
+  assert.equal(plainText('**https://a.com/x_y_z** and (https://b.com/c_(d))'), 'https://a.com/x_y_z and (https://b.com/c_(d))');
   assert.equal(plainText(`gets cold <:parrot:${'a'.repeat(32)}>`), 'gets cold :parrot:');
   assert.equal(plainText('2 * 3 * 4 = 24, file_name_here'), '2 * 3 * 4 = 24, file_name_here');
   assert.equal(plainText(null), '');
