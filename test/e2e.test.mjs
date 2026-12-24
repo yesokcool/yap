@@ -308,6 +308,46 @@ await test('edit your message: ↑ in an empty box, Enter saves, others see (edi
   assert.equal(await a.inputValue('#input'), '');
 });
 
+await test('an edit survives a reconnect, also when the message is too old for the page the chat loads again', async () => {
+  const text = `edit me later ${Date.now()}`;
+  await a.fill('#input', text);
+  await a.press('#input', 'Enter');
+  await b.waitForSelector(`.msg .body:text("${text}")`, { timeout: 5000 });
+  await a.waitForFunction((t) => yap.state.history.get('general')?.messages.some((m) => m.body === t), text, { timeout: 5000 });
+  await a.press('#input', 'ArrowUp');
+  await a.waitForSelector('#edit-bar:not([hidden])');
+  await a.fill('#input', `${text} (fixed)`);
+  const sid = await a.evaluate(() => {
+    const was = yap.state.sid;
+    yap.ui.dropSocket();
+    return was;
+  });
+  await a.waitForFunction((was) => yap.state.status === 'online' && yap.state.sid !== was && yap.state.history.get('general')?.messages.length, sid, { timeout: 15000 });
+  await a.evaluate((t) => { // as if 50 newer ones had come
+    const h = yap.state.history.get('general');
+    h.messages = h.messages.filter((m) => m.body !== t);
+  }, text);
+  assert.equal(await a.inputValue('#input'), `${text} (fixed)`, 'still being edited');
+  await a.press('#input', 'Enter');
+  await b.waitForSelector(`.msg .body:has-text("${text} (fixed)") .edited`, { timeout: 5000 });
+  assert.equal(await a.isHidden('#edit-bar'), true);
+});
+
+await test('two tabs of one browser: neither puts the other’s settings or read marks back; what one reads is read in the other', async () => {
+  const other = await a.context().newPage();
+  await other.goto(BASE);
+  await other.waitForFunction(() => globalThis.yap?.state.status === 'online', null, { timeout: 15000 });
+  await other.evaluate(async () => (await import('/js/settings.js')).save({ soundboardVolume: 0.25, lastRead: { ...yap.settings.lastRead, elsewhere: 500 } }));
+  await a.waitForFunction(() => yap.settings.lastRead.elsewhere === 500, null, { timeout: 5000 });
+  await a.evaluate(async () => (await import('/js/settings.js')).save({ micVolume: 0.75, lastRead: { ...yap.settings.lastRead, elsewhere: 400, another: 7 } }));
+  const saved = await a.evaluate(() => JSON.parse(localStorage.getItem('yap.settings')));
+  assert.deepEqual([saved.soundboardVolume, saved.micVolume, saved.lastRead.elsewhere, saved.lastRead.another], [0.25, 0.75, 500, 7]);
+  assert.equal(saved.token, await a.evaluate(() => yap.settings.token));
+  await other.evaluate(async () => (await import('/js/settings.js')).save({ soundboardVolume: 0.5 }));
+  await a.evaluate(async () => (await import('/js/settings.js')).save({ micVolume: 1 }));
+  await other.close();
+});
+
 await test('Settings › Invite: make a personal link; Places: add a link everyone sees', async () => {
   await a.click('[data-action="open-settings"]');
   const inviteTab = await a.evaluate(() => [...document.querySelectorAll('#settings-tabs [data-tab]')].find((b) => b.textContent === 'Invite')?.dataset.tab);
@@ -1427,6 +1467,26 @@ await test('offline: a message you send waits, says so, and goes out when you ar
   await b.waitForSelector(`.msg .body:text-is("${text}")`, { timeout: 15000 });
   await a.waitForSelector(`.msg:not(.pending):has(.body:text-is("${text}"))`, { timeout: 5000 });
   assert.equal(await a.locator('.pending-note').count(), 0);
+});
+
+await test('a poll or a picture on its way as the connection dies still arrives, once', async () => {
+  const lost = `Lost on the way ${RUN}?`;
+  const arrived = `Arrived after all ${RUN}?`;
+  await a.evaluate(([lost, arrived]) => {
+    // The first gets nowhere, though the socket took it; the second arrives and its echo doesn't.
+    const real = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (data) {
+      if (!String(data).includes(lost)) real.call(this, data);
+    };
+    const poll = (body) => yap.ui.send({ t: 'send', channelId: 'general', body, poll: { options: ['Yes', 'No'] } });
+    poll(lost);
+    poll(arrived);
+    WebSocket.prototype.send = real;
+  }, [lost, arrived]);
+  await a.evaluate(() => yap.ui.dropSocket());
+  for (const q of [lost, arrived]) await b.waitForSelector(`.msg .body:has-text("${q}")`, { timeout: 15000 });
+  await a.waitForFunction(() => yap.state.status === 'online' && !yap.state.outbox.length, null, { timeout: 15000 });
+  for (const q of [lost, arrived]) assert.equal(await b.locator(`.msg .body:has-text("${q}")`).count(), 1, q);
 });
 
 await test('12 messages in a burst: the server takes 10 and says slow down, the rest go out a moment later, each once, in order', async () => {

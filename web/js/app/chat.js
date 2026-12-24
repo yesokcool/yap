@@ -202,14 +202,13 @@ export function onSendError(msg) {
 
 /**
  * The socket dropped: nothing is out any more, and `ready` sends the outbox
- * again. A send that was out without a copy to show (a picture, a poll) may
- * have arrived, so it isn't sent twice; one with a copy goes again (as before).
+ * again, same nonces. What had arrived after all is answered with the message
+ * it made, not posted twice (PROTOCOL.md › `send`).
  */
 export function onSendsLost() {
   clearTimeout(resendTimer);
   resendTimer = null;
   pacing = false;
-  state.outbox = state.outbox.filter((e) => !e.out || state.pending.has(e.nonce));
   for (const e of state.outbox) Object.assign(e, { out: 0, tries: 0 });
 }
 

@@ -144,7 +144,8 @@ export function startEdit(id) {
     if (!note || note === 'pending' || note.error) return toast('Unlock your Personal space to edit that.');
     text = note.text ?? '';
   }
-  state.editing = { id: m.id, channelId: m.channelId, note, draft: state.editing ? state.editing.draft : input.value };
+  // (`m` is kept: after a reconnect the chat has only its newest messages, and an older one you're editing isn't among them.)
+  state.editing = { id: m.id, channelId: m.channelId, m, note, draft: state.editing ? state.editing.draft : input.value };
   input.value = plainEmojis(text);
   autosize();
   input.focus();
@@ -162,17 +163,17 @@ export function cancelEdit() {
 
 function saveEdit(body) {
   const { id, note } = state.editing;
-  const m = findMessage(id);
-  if (!body.trim() && !m?.gif && !m?.image && !note?.gif && !note?.image) {
+  const m = findMessage(id) ?? state.editing.m;
+  if (!body.trim() && !m.gif && !m.image && !note?.gif && !note?.image) {
     cancelEdit();
     return askDelete(id);
   }
   // Said here, with the edit still open: the page shows an edit before the server has answered.
-  if (m?.poll && body !== m.body && body.length > MAX_POLL_QUESTION) return toast(`A poll's question can be up to ${MAX_POLL_QUESTION} characters.`);
+  if (m.poll && body !== m.body && body.length > MAX_POLL_QUESTION) return toast(`A poll's question can be up to ${MAX_POLL_QUESTION} characters.`);
   // Nothing goes out while offline (edits aren't queued like new messages): the edit stays open
   // instead of looking saved and coming back as the old text.
-  if (m && body !== (note ? note.text : m.body) && !conn?.open) return toast('Not connected right now. Your edit is still here; save it again in a moment.');
-  if (m && note) {
+  if (body !== (note ? note.text : m.body) && !conn?.open) return toast('Not connected right now. Your edit is still here; save it again in a moment.');
+  if (note) {
     // Encrypted note: re-seal the new text with whatever GIF/picture it had.
     if (body !== note.text) {
       sealNote({ ...note, text: body }).then((sealed) => {
@@ -184,7 +185,7 @@ function saveEdit(body) {
     cancelEdit();
     return;
   }
-  if (m && body !== m.body && m.channelId === personalId() && state.vault.wrap && body) {
+  if (body !== m.body && m.channelId === personalId() && state.vault.wrap && body) {
     // A plain note (e.g. a saved bookmark) in an encrypted space: seal what you add.
     sealNote({ text: body }).then((sealed) => {
       conn?.send({ t: 'edit', id, body: sealed });
@@ -194,7 +195,7 @@ function saveEdit(body) {
     cancelEdit();
     return;
   }
-  if (m && body !== m.body) {
+  if (body !== m.body) {
     conn?.send({ t: 'edit', id, body });
     Object.assign(m, { body, editedAt: Date.now() });
   }
