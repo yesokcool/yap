@@ -838,6 +838,20 @@ if (ADMIN) {
     assert.ok(first.channels.length && first.users.length && first.emojis.length);
     assert.ok(first.schema >= 3);
     assert.ok(messages.some((m) => m.id === sentId && m.deletedAt), 'deleted message is in the backup');
+    // Paged: the tables that grow come on their own, and hold the very same rows.
+    const get = (q) => fetch(`${BASE}/api/admin/export?${q}`, auth);
+    const paged = await (await get('paged=1&after=0')).json();
+    assert.ok(paged.more.includes('strokes') && paged.more.includes('reactions'));
+    assert.deepEqual([...Object.keys(paged).filter((k) => k !== 'more'), ...paged.more].sort(), Object.keys(first).sort(), 'nothing is left out');
+    const sorted = (rows) => rows.map((r) => JSON.stringify(r)).sort();
+    for (const table of paged.more) {
+      assert.equal(paged[table], undefined);
+      const { rows, next } = await (await get(`table=${table}&after=0`)).json();
+      assert.equal(next, null);
+      assert.deepEqual(sorted(rows), sorted(first[table]), table);
+      if (rows.length && table !== 'modLog') assert.deepEqual((await (await get(`table=${table}&after=${rows.length + 1_000_000}`)).json()).rows, []);
+    }
+    assert.equal((await get('table=users&after=0')).status, 400, 'only those tables');
     const media = await (await fetch(`${BASE}/api/admin/media`, auth)).json();
     assert.ok(media.some((m) => m.id === emoji.id));
   });

@@ -42,7 +42,7 @@ import {
 } from './protocol';
 import { WAITING, WEAK, devicesOf, onHandoff, onHello, onObsCreate, onObsRevoke, onResetPin, onRevokeDevice, onSetPin, onSignOut, onSignOutOthers, onVaultSet, resetPin, setTestPin, vaultOf } from './hub-accounts';
 import { DB_LIMIT_BYTES, EMOJI_RATE, addChannels, addEmoji, archiveChannels, checkInvite, invites, links, mergeUsers, modLog, onApprove, onBan, onChannelArchive, onChannelBitrate, onChannelCreate, onClaimOwner, onEmojiDelete, onEmojiRename, onInviteCreate, onInviteRevoke, onLinkAdd, onResetMain, resetMainKey, onLinkRemove, onRole, onStats, setRole, stats, unarchiveChannels, unmergeUser, type AddEmojiResult } from './hub-admin';
-import { exportPage, importBackup } from './hub-backup';
+import { exportPage, exportRows, importBackup, type ImportPart } from './hub-backup';
 import { addDrawing, gallery, onDrawHistory, onDrawNew, onDrawOpen, onDrawPin, onDrawRestore, onDrawSeg, onDrawState, onDrawStroke, onDrawUndo, onDrawVersion, onDrawWipe } from './hub-draw';
 import { addSound, hangs, onHangCancel, onHangSet, onSoundDelete, onSoundPlay, nextHangAt, onWhenGet, onWhenSet, sounds, startDueHangs } from './hub-extras';
 import { onDelete, onEdit, onHistory, onPersonalPlain, onPersonalSeal, onPin, onPins, onPollVote, onReact, onSearch, onSend, onShelf, onUnreadCounts } from './hub-messages';
@@ -884,11 +884,15 @@ export class Hub extends DurableObject<Env> {
     return addEmoji(this, input);
   }
 
-  async exportPage(afterTs: number, limit: number) {
-    return exportPage(this, afterTs, limit);
+  async exportPage(afterTs: number, limit: number, paged?: boolean) {
+    return exportPage(this, afterTs, limit, paged);
   }
 
-  async importBackup(part: { phase: string; data?: Record<string, unknown>; messages?: Record<string, unknown>[] }): Promise<{ ok: boolean; message?: string; count?: number }> {
+  async exportRows(table: string, after: number) {
+    return exportRows(this, table, after);
+  }
+
+  async importBackup(part: ImportPart): Promise<{ ok: boolean; message?: string; count?: number }> {
     return importBackup(this, part);
   }
 

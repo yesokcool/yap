@@ -51,6 +51,23 @@ export function orFail(fn) {
   }
 }
 
+/** `rows` in pieces of at most `max` rows and about `chars` characters of JSON (a request to the server can't be any size). */
+export function* pieces(rows, max, chars = 2 * 1024 * 1024) {
+  let piece = [];
+  let size = 0;
+  for (const row of rows) {
+    const length = JSON.stringify(row).length;
+    if (piece.length === max || (piece.length && size + length > chars)) {
+      yield piece;
+      piece = [];
+      size = 0;
+    }
+    piece.push(row);
+    size += length;
+  }
+  if (piece.length) yield piece;
+}
+
 /**
  * The stored files (media ids) a backup refers to, which a restore of it
  * needs: custom emojis (deleted ones too: old messages still show them),

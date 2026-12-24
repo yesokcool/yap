@@ -21,11 +21,14 @@ export async function adminRoute(request: Request, url: URL, env: Env): Promise<
       if (!adminOk(env, request)) return new Response('Admin key required.', { status: 401 });
       return Response.json({ hub: await hub(env).stats(), media: await media(env).stats() });
 
-    // Backup: GET pages until `next` is null. Media blobs: /api/admin/media, then /api/admin/media/<id>.
+    // Backup: GET pages until `next` is null (`paged=1`, then ?table=<each of `more`> the same way). Media blobs: /api/admin/media, then /api/admin/media/<id>.
     case '/api/admin/export': {
       if (!adminOk(env, request)) return new Response('Admin key required.', { status: 401 });
       const after = Number(url.searchParams.get('after') ?? 0) || 0;
-      return Response.json(await hub(env).exportPage(after, 5000));
+      const table = url.searchParams.get('table');
+      if (table === null) return Response.json(await hub(env).exportPage(after, 5000, url.searchParams.get('paged') === '1'));
+      const rows = await hub(env).exportRows(table, after);
+      return rows ? Response.json(rows) : new Response('No such table.', { status: 400 });
     }
 
     // Bulk-add emojis without a live session: POST raw image bytes.

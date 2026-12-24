@@ -41,10 +41,22 @@ async function main() {
   const backup = { format: 'yap-backup', version: 1, server: BASE, exportedAt: new Date().toISOString(), messages: [] };
   let after = 0;
   for (;;) {
-    const page = await (await get(`/api/admin/export?after=${after}`, key)).json();
-    // First page: every table but messages (channels, users, emojis, reactions, drawings, …).
-    if (after === 0) for (const [k, v] of Object.entries(page)) if (k !== 'messages' && k !== 'next' && v !== undefined) backup[k] = v;
-    backup.messages.push(...page.messages);
+    const page = await (await get(`/api/admin/export?paged=1&after=${after}`, key)).json();
+    // First page: every table but messages (channels, users, emojis, drawings, …), and the names of the
+    // ones that grow (`more`: strokes, reactions, …), which come in pages of their own. A server from
+    // before 2026-12-24 sends those with the rest.
+    if (after === 0) {
+      for (const [k, v] of Object.entries(page)) if (!['messages', 'next', 'more'].includes(k) && v !== undefined) backup[k] = v;
+      for (const table of page.more ?? []) {
+        backup[table] = [];
+        for (let from = 0; from !== null;) {
+          const { rows, next } = await (await get(`/api/admin/export?table=${table}&after=${from}`, key)).json();
+          for (const row of rows) backup[table].push(row);
+          from = next;
+        }
+      }
+    }
+    for (const m of page.messages) backup.messages.push(m);
     if (page.next === null) break;
     after = page.next;
   }
