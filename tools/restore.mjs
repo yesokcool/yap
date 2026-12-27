@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { adminKey } from './instance.mjs';
-import { fail, referencedMedia, usage } from './lib.mjs';
+import { fail, pieces, referencedMedia, usage } from './lib.mjs';
 
 const args = process.argv.slice(2);
 const option = (name) => {
@@ -77,15 +77,20 @@ async function main() {
   }
   console.log(`  files: ${images}${skipped ? ` (${skipped} this backup doesn't use left out)` : ''}`);
 
-  // 2. Every table but messages (refused unless the server is empty).
+  // 2. Every table but messages (refused unless the server is empty); the ones that grow, in pieces.
   const { messages, ...rest } = backup;
-  const begun = await post('/api/admin/import', { phase: 'begin', data: rest }, key);
-  console.log(`  rows: ${begun.count}`);
+  const growing = ['reactions', 'edits', 'strokes', 'drawVersions', 'pollVotes', 'modLog'].map((table) => [table, rest[table] ?? []]);
+  for (const [table] of growing) delete rest[table];
+  let rows = (await post('/api/admin/import', { phase: 'begin', data: rest }, key)).count;
+  for (const [table, all] of growing) {
+    for (const piece of pieces(all, 20_000)) rows += (await post('/api/admin/import', { phase: 'rows', table, rows: piece }, key)).count;
+  }
+  console.log(`  rows: ${rows}`);
 
   // 3. Messages, a page at a time.
   let restored = 0;
-  for (let i = 0; i < messages.length; i += PAGE) {
-    restored += (await post('/api/admin/import', { phase: 'messages', messages: messages.slice(i, i + PAGE) }, key)).count;
+  for (const piece of pieces(messages, PAGE)) {
+    restored += (await post('/api/admin/import', { phase: 'messages', messages: piece }, key)).count;
   }
   console.log(`  messages: ${restored} of ${messages.length}`);
 

@@ -379,6 +379,23 @@ t('push-to-talk double-tap: two presses within 400 ms stay live; the next press 
   assert.deepEqual([long.open, long.latched], [false, false]);
 });
 
+t('push-to-talk let go of to be safe, and still held: the same press goes on, never a double-tap', () => {
+  const p = new PttLatch();
+  p.down(0);
+  p.up();
+  p.again();
+  assert.deepEqual([p.open, p.latched], [true, false], 'open again, not latched, however quickly');
+  p.up();
+  assert.equal(p.open, false, 'let go');
+  const q = new PttLatch();
+  q.down(0);
+  q.up();
+  q.down(100);
+  q.up();
+  q.again();
+  assert.equal(q.latched, true, 'it doesn\'t end a latch either: only a press does');
+});
+
 t('your own connection: shown when most people lose > 3 % of yours three rounds in a row; gone after three good ones', () => {
   const own = new OwnConnection();
   const bad = { fraction: 0.08, rtt: 40 };

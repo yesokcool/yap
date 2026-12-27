@@ -2,11 +2,12 @@
 //   node test/unit.test.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { renderBody, isJumbo, esc, plainText, plainHtml, clip } from '../web/js/format.js';
+import { renderBody, isJumbo, esc, plainText, plainHtml, clip, formatPast, formatTime } from '../web/js/format.js';
 import { youtubeId, clock, WatchParty } from '../web/js/watch.js';
 import { Ducker, DUCK } from '../web/js/duck.js';
 import { tuneOpus } from '../web/js/voice.js';
 import { findMentions } from '../web/js/mentions.js';
+import { fromMatches, markWords, searchTerms } from '../web/js/search-terms.js';
 import { settings, keyProtocols, socketUrl } from '../web/js/settings.js';
 
 const cases = [];
@@ -20,6 +21,24 @@ t('links: only http(s), trailing punctuation left outside', () => {
   assert.match(renderBody('go to https://a.com/x?y=1&z=2.'), /<a href="https:\/\/a\.com\/x\?y=1&amp;z=2" [^>]*>https:\/\/a\.com\/x\?y=1&amp;z=2<\/a>\.$/);
   assert.doesNotMatch(renderBody('javascript:alert(1)'), /<a /);
 });
+t('links: end at a spoiler, at formatting marks and at < or >; brackets that are part of one stay', () => {
+  const link = (url) => `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`;
+  const spoiler = (html) => `<span class="spoiler" data-action="reveal-spoiler" role="button" tabindex="0" title="Spoiler — click to show">${html}</span>`;
+  const url = 'https://a.com/x?y=1&z=2';
+  assert.equal(renderBody(`the ending: ||${url}||`), `the ending: ${spoiler(link(url))}`);
+  assert.equal(renderBody(`||${url}|| and ||https://b.com||`), `${spoiler(link(url))} and ${spoiler(link('https://b.com'))}`);
+  assert.equal(renderBody('||a **b** `c||d` e||'), spoiler('a <strong>b</strong> <code>c||d</code> e'));
+  assert.equal(renderBody('https://a.com/a||b'), link('https://a.com/a||b'), 'a lone || is no spoiler');
+  assert.equal(renderBody(`**${url}**`), `<strong>${link(url)}</strong>`);
+  assert.equal(renderBody(`*${url}* ~~${url}~~`), `<em>${link(url)}</em> <s>${link(url)}</s>`);
+  assert.equal(renderBody(`<${url}>, "${url}"`), `&lt;${link(url)}&gt;, &quot;${link(url)}&quot;`);
+  assert.equal(renderBody('see (https://en.wikipedia.org/wiki/Yap_(food)).'), `see (${link('https://en.wikipedia.org/wiki/Yap_(food)')}).`);
+  assert.equal(renderBody('https://a.com/?q&'), link('https://a.com/?q&'));
+  assert.equal(renderBody('\ue003</b>\ue002x\ue003'), '&lt;/b&gt;x', "typed private-use characters aren't marks");
+  const long = `https://a.com/${')'.repeat(40_000)}`;
+  const started = Date.now();
+  assert.ok(renderBody(long).startsWith(link('https://a.com/')) && Date.now() - started < 500, 'a silly one is quick');
+});
 t('an @name inside a URL stays part of the link (review finding)', () => {
   const html = renderBody('https://youtube.com/@Sam', ['Sam']);
   assert.equal(html, '<a href="https://youtube.com/@Sam" target="_blank" rel="noopener noreferrer">https://youtube.com/@Sam</a>');
@@ -31,9 +50,22 @@ t('plainText: snippets drop the formatting marks, keep the words', () => {
   assert.equal(plainText('> quoted\nreply', { line: true }), 'quoted reply');
   assert.equal(plainText('see https://a.com/x_y_z and _this_'), 'see https://a.com/x_y_z and this');
   assert.equal(plainText('the ending: ||the dog lives|| 🐶'), 'the ending: ▒▒▒ 🐶');
+  assert.equal(plainText('the ending: ||https://a.com/it_was_him|| 🐶'), 'the ending: ▒▒▒ 🐶', 'one that ends in a link (in phone pushes too)');
+  assert.equal(plainText('**https://a.com/x_y_z** and (https://b.com/c_(d))'), 'https://a.com/x_y_z and (https://b.com/c_(d))');
   assert.equal(plainText(`gets cold <:parrot:${'a'.repeat(32)}>`), 'gets cold :parrot:');
   assert.equal(plainText('2 * 3 * 4 = 24, file_name_here'), '2 * 3 * 4 = 24, file_name_here');
   assert.equal(plainText(null), '');
+});
+t('formatPast: today, yesterday and the days before go by the calendar, over New Year too', () => {
+  const at = (...parts) => new Date(...parts).getTime();
+  const now = at(2027, 0, 1, 0, 20); // twenty past midnight on New Year's Day
+  const past = (...parts) => formatPast(at(...parts), now);
+  assert.equal(past(2027, 0, 1, 0, 5), formatTime(at(2027, 0, 1, 0, 5)));
+  assert.equal(past(2026, 11, 31, 23, 50), `yesterday, ${formatTime(at(2026, 11, 31, 23, 50))}`);
+  assert.equal(past(2026, 11, 31, 0, 1), `yesterday, ${formatTime(at(2026, 11, 31, 0, 1))}`, 'more than 24 hours ago, and still yesterday');
+  assert.equal(past(2026, 11, 30, 23, 50), `${new Date(2026, 11, 30).toLocaleDateString(undefined, { weekday: 'long' })}, ${formatTime(at(2026, 11, 30, 23, 50))}`);
+  assert.equal(past(2026, 11, 25, 12, 0), new Date(2026, 11, 25).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }), 'the same weekday a week ago is a date');
+  assert.equal(past(2026, 0, 3, 12, 0), new Date(2026, 0, 3).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }), 'last January has its year');
 });
 t('plainHtml: escaped, custom emojis drawn small, cut and marked safely', () => {
   const id = 'b'.repeat(32);
@@ -47,6 +79,28 @@ t('clip: cut at a word, one ellipsis, never "end.…"', () => {
   assert.equal(clip('the cafe at the far end. Then back', 24), 'the cafe at the far end…');
   assert.equal(clip('supercalifragilistic', 10), 'supercalif…');
   assert.equal(clip('123456789😀 and more', 10), '123456789…', 'never half an emoji');
+});
+t('search: words, phrases in quotes, from: and has:', () => {
+  const none = { words: [], from: [], has: [] };
+  assert.deepEqual(searchTerms('  Hello  WORLD '), { ...none, words: ['hello', 'world'] });
+  assert.deepEqual(searchTerms('"far end" cafe'), { ...none, words: ['far end', 'cafe'] });
+  assert.deepEqual(searchTerms('cafe "far en'), { ...none, words: ['cafe', 'far en'] }, 'a phrase still being typed');
+  assert.deepEqual(searchTerms('a 27" monitor'), { ...none, words: ['a', '27', 'monitor'] });
+  assert.deepEqual(searchTerms('from:ben From:"Sam Lee" has:pictures HAS:gif has:"link" has:cheese'), { ...none, from: ['ben', 'Sam Lee'], has: ['image', 'gif', 'link'] });
+  assert.deepEqual(searchTerms('from: from:"Sam L'), { ...none, from: ['Sam L'] }, 'a name still being typed');
+  assert.deepEqual(searchTerms('École ПРИВЕТ'), { ...none, words: ['école', 'привет'] });
+  assert.deepEqual(searchTerms('"" "'), none);
+  assert.deepEqual(searchTerms(undefined), none);
+  assert.ok(fromMatches('sam l', 'Sam Lee') && !fromMatches('lee', 'Sam Lee') && !fromMatches('x', undefined));
+});
+t('search results: every word marked once, never inside a tag or an entity', () => {
+  assert.equal(markWords('good morning', ['good', 'm']), '<mark>good</mark> <mark>m</mark>orning');
+  assert.equal(markWords('a dark mark', ['a', 'mark']), '<mark>a</mark> d<mark>a</mark>rk <mark>mark</mark>');
+  assert.equal(markWords(esc('I am <here> & "there"'), ['am', 'lt', 'q']), 'I <mark>am</mark> &lt;here&gt; &amp; &quot;there&quot;');
+  assert.equal(markWords(esc('you & me'), ['& me']), 'you <mark>&amp; me</mark>');
+  assert.equal(markWords(esc("don't (really)"), ["don't", '(r']), '<mark>don&#39;t</mark> <mark>(r</mark>eally)');
+  assert.equal(markWords('Привет, École', ['привет', 'école']), '<mark>Привет</mark>, <mark>École</mark>');
+  assert.equal(markWords('as it was', []), 'as it was');
 });
 t('mentions: longest name wins, not inside words or emails', () => {
   assert.match(renderBody('hi @Sam Lee!', ['Sam', 'Sam Lee']), /<span class="mention">@Sam Lee<\/span>!/);

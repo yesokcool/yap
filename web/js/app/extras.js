@@ -9,11 +9,11 @@ import { DoodlePad, doodleId } from '../doodle.js';
 import { Soundboard } from '../soundboard.js';
 import { placeNear } from '../place.js';
 import { $, conn, findMessage, isMod, noHover, state } from './state.js';
-import { openedBy, popoverOpened, toast } from './ui.js';
+import { openedBy, popoverOpened, tell, toast } from './ui.js';
 import { postImage, postSound } from './uploads.js';
 import { whenPlanner } from './places.js';
 import { renderChannels, renderLinks } from './sidebar.js';
-import { isUnread, reading } from './chat.js';
+import { isUnread, markRead } from './chat.js';
 import { reactPicker } from './composer.js';
 
 export let doodlePad = null;
@@ -25,11 +25,29 @@ export function requestUnreadCounts() {
   if (unread.length) conn?.send({ t: 'unread.counts', since: Object.fromEntries(unread.map((c) => [c.id, settings.lastRead[c.id] ?? 0])) });
 }
 
+let recountTimer = null;
+/** A message you hadn't read was deleted: ask again what's new there (maybe nothing), once the deleting stops. */
+export function recountUnread() {
+  clearTimeout(recountTimer);
+  recountTimer = setTimeout(requestUnreadCounts, 1000);
+}
+
+/** The server answers these a few at once, then one each 5 s. The page asks them by itself, so a "slow down" says nothing: ask again then. */
+export function onUnreadCountsError(msg) {
+  if (msg.code !== 'slow_down') return toast(msg.message);
+  clearTimeout(recountTimer);
+  recountTimer = setTimeout(requestUnreadCounts, 5100);
+}
+
 export function onUnreadCounts(counts) {
-  // Mentions that came while you were away (older servers don't count them: `mentions` is missing).
   for (const [id, c] of Object.entries(counts)) {
-    if (typeof c.mentions !== 'number' || reading(id)) continue;
-    if (c.mentions > (state.mentions.get(id) ?? 0)) state.mentions.set(id, c.mentions);
+    const channel = state.channels.get(id);
+    if (!channel || !isUnread(channel)) continue; // (read since we asked)
+    if (!c.n) markRead(id); // what was new is gone
+    // The server's count, up or down: mentions that came while you were away, or were deleted
+    // since (older servers don't count them: `mentions` is missing).
+    else if (c.mentions) state.mentions.set(id, c.mentions);
+    else if (c.mentions === 0) state.mentions.delete(id);
   }
   renderChannels();
   if ($('catchup-dialog').open) renderCatchup(counts);
@@ -41,7 +59,7 @@ export function openDoodle(button) {
     done: async (blob) => {
       try {
         const { id } = await postImage('/api/doodle', blob);
-        conn?.send({ t: 'react', id: doodleTarget, emoji: `<d:${id}>`, on: true });
+        tell({ t: 'react', id: doodleTarget, emoji: `<d:${id}>`, on: true });
         return true;
       } catch (err) {
         toast(`Couldn't send the doodle: ${err.message}`);
@@ -76,12 +94,12 @@ export function openSoundboard(button) {
   soundboard ??= new Soundboard($('soundboard'), {
     sounds: () => [...state.sounds.values()],
     inVoice: () => Boolean(state.voiceChannel),
-    play: (id) => conn?.send({ t: 'sound.play', id }),
+    play: (id) => tell({ t: 'sound.play', id }),
     upload: async (blob, name, emoji) => {
       await postSound(blob, { kind: 'board', name, emoji });
       toast(`“${name}” is on the soundboard.`);
     },
-    remove: (sound) => conn?.send({ t: 'sound.delete', id: sound.id }),
+    remove: (sound) => tell({ t: 'sound.delete', id: sound.id }),
     canRemove: (sound) => sound.uid === settings.uid || isMod(),
     toast,
   });
@@ -205,7 +223,7 @@ export function setAway() {
     const t = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9);
     until = t.getTime();
   } else if (choice) until = now.getTime() + Number(choice) * 60_000;
-  conn?.send({ t: 'profile', away: { text, until } });
+  tell({ t: 'profile', away: { text, until } });
 }
 
 /** Settings › Notifications › Quiet hours → the server (it holds back pushes). */
@@ -219,5 +237,5 @@ export function sendQuiet(until = state.notify?.quiet?.until ?? null) {
   const from = on ? minutes(form.quietFrom.value) : 0;
   const to = on ? minutes(form.quietTo.value) : 0;
   const quiet = on || until ? { from, to, tz: Intl.DateTimeFormat().resolvedOptions().timeZone, mentions: form.quietMentions.checked, until } : null;
-  conn?.send({ t: 'notify.quiet', quiet });
+  tell({ t: 'notify.quiet', quiet });
 }

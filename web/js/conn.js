@@ -4,7 +4,8 @@ const PONG_MS = 10_000;
 
 /**
  * The one WebSocket to the server, with heartbeat and automatic reconnect.
- * Events: 'open', 'message' (detail = parsed frame), 'close' (detail =
+ * Events: 'open', 'heard' (anything from the server, a pong too, just before
+ * it's handled), 'message' (detail = parsed frame), 'close' (detail =
  * { code, reason } when the server closed it). `url` and `protocols` can
  * change between connections (a new invite key).
  */
@@ -54,6 +55,7 @@ export class Connection extends EventTarget {
       this.#emit('open');
     };
     ws.onmessage = (e) => {
+      this.#emit('heard');
       if (e.data === 'pong') {
         this.#pongAt = Date.now();
         return;

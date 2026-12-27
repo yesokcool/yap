@@ -2,6 +2,7 @@
 // polls, search, pins, the media shelf, catch-up counts, and sealing old
 // Personal-space notes.
 import { findMentions } from '../web/js/mentions.js';
+import { fromMatches, searchTerms } from '../web/js/search-terms.js';
 import type { Attachment } from './attachment';
 import { MESSAGE_COLUMNS, toMessage, type MessageExtra, type MessageRow } from './rows';
 import { cleanPoll, doodleId, rollDice } from './extras';
@@ -131,7 +132,9 @@ function answerRepeat(hub: HubHost, ws: WebSocket, me: Attachment, channelId: st
   // Deleted meanwhile (by a mod, say): sending it again mustn't bring it back.
   if (sent.deleted_at) throw new ClientError('no_message', 'That message was deleted.');
   // Other words under the same nonce are a new message from a client that reuses nonces (a roll's text is the server's).
-  if (sent.body !== body && !sent.extra?.includes('"roll"')) return false;
+  // What it said before an edit isn't: it was changed on another device before this one was back.
+  const saidBefore = () => hub.sql.exec('SELECT 1 FROM message_edits WHERE message_id = ? AND body = ? LIMIT 1', sent.id, body).toArray().length > 0;
+  if (sent.body !== body && !sent.extra?.includes('"roll"') && !saidBefore()) return false;
   hub.send(ws, { t: 'message', message: present(hub, [sent])[0], nonce });
   return true;
 }
@@ -211,9 +214,9 @@ function reactionsOf(hub: HubHost, ids: string[]): Map<string, Reaction[]> {
 }
 
 /** Edit your own message. The previous text goes to message_edits first. */
-export function onEdit(hub: HubHost, me: Attachment, msg: Extract<ClientMessage, { t: 'edit' }>) {
-  const row = hub.sql.exec<{ user_id: string; channel_id: string; body: string; gif: string | null; image: string | null; extra: string | null }>(
-    'SELECT user_id, channel_id, body, gif, image, extra FROM messages WHERE id = ? AND deleted_at IS NULL', String(msg.id),
+export function onEdit(hub: HubHost, ws: WebSocket, me: Attachment, msg: Extract<ClientMessage, { t: 'edit' }>) {
+  const row = hub.sql.exec<{ user_id: string; channel_id: string; body: string; gif: string | null; image: string | null; edited_at: number | null; extra: string | null }>(
+    'SELECT user_id, channel_id, body, gif, image, edited_at, extra FROM messages WHERE id = ? AND deleted_at IS NULL', String(msg.id),
   ).toArray()[0];
   if (!row) throw new ClientError('no_message', 'Message not found.');
   if (hub.canonical(row.user_id) !== me.uid) throw new ClientError('forbidden', 'You can only edit your own messages.');
@@ -222,8 +225,20 @@ export function onEdit(hub: HubHost, me: Attachment, msg: Extract<ClientMessage,
   if (!channel) throw new ClientError('no_channel', 'That channel does not exist.');
   const body = typeof msg.body === 'string' ? msg.body.replace(/\s+$/, '') : '';
   if (!body.trim() && !row.gif && !row.image) throw new ClientError('empty', 'Message is empty. Delete it instead.');
+  // A poll's question keeps its limit when it's edited.
+  if (body.length > LIMITS.pollQuestionChars && row.extra && (JSON.parse(row.extra) as MessageExtra).poll) throw new ClientError('bad_poll', `Ask a question (up to ${LIMITS.pollQuestionChars} characters).`);
   if (body.length > bodyLimit(channel, body)) throw tooLong(channel, body);
-  if (body === row.body) return;
+  // With `was` it's always answered: it may be here already, only its answer lost with the socket.
+  const was = typeof msg.was === 'number' ? msg.was : null;
+  const stands = row.edited_at ?? 0;
+  if (body === row.body) {
+    if (was !== null) hub.send(ws, { t: 'edited', id: String(msg.id), channelId: row.channel_id, body, editedAt: stands });
+    return;
+  }
+  // And it only replaces the text it was written over: never a newer edit, nor a note sealed since (which isn't one).
+  if (was !== null && (was !== stands || (ENCRYPTED_NOTE_RE.test(row.body) && !ENCRYPTED_NOTE_RE.test(body)))) {
+    throw new ClientError('edited', 'That message was changed somewhere else meanwhile.');
+  }
   const now = Date.now();
   hub.sql.exec('INSERT INTO message_edits (message_id, body, edited_at) VALUES (?, ?, ?)', String(msg.id), row.body, now);
   hub.sql.exec('UPDATE messages SET body = ?, edited_at = ? WHERE id = ?', body, now, String(msg.id));
@@ -345,51 +360,62 @@ function pollVotes(hub: HubHost, id: string, options: number): string[][] {
   return votes;
 }
 
+/** Words of one search the database is asked about: it takes 100 bound values at most, channels included. */
+const SEARCH_WORDS = 8;
+/** The longest LIKE pattern Cloudflare's SQLite takes; a longer one is an error, not a slow search. */
+const LIKE_BYTES = 50;
+
 /**
- * Plain-text search, newest first. Words must all appear; `from:Name` and
- * `has:image|gif|link` narrow it. A LIKE scan is fine at friend-group size.
+ * A pattern every message with `word` in it matches: as much of its start as
+ * fits. SQLite only knows that A is a, so any letter past ASCII is let through
+ * ("_" is one character, and one byte) and "École" and "ПРИВЕТ" are found.
+ * (Turkish İ is one letter that's two in lowercase, i and a dot: "%" stands for either.)
+ */
+function likePattern(word: string) {
+  let start = '';
+  for (const c of word.match(/i̇|./gsu) ?? []) {
+    const piece = c === 'i̇' ? '%' : c > '\x7f' ? '_' : /[\\%_]/.test(c) ? `\\${c}` : c;
+    if (start.length + piece.length > LIKE_BYTES - 2) break;
+    start += piece;
+  }
+  return `%${start}%`;
+}
+
+/**
+ * Plain-text search, newest first (what the words mean: web/js/search-terms.js,
+ * shared with the page). A LIKE scan is fine at friend-group size.
  */
 export function onSearch(hub: HubHost, ws: WebSocket, me: Attachment, msg: Extract<ClientMessage, { t: 'search' }>) {
-  const q = String(msg.q ?? '').slice(0, 200);
-  const where: string[] = ['deleted_at IS NULL', "body NOT LIKE 'e1:%'"];
-  const args: (string | number)[] = [];
+  const asked = String(msg.q ?? '');
+  const q = asked.slice(0, 200);
+  // (It goes back as it was asked: the apps drop an answer to anything else.)
+  const found = (messages: Message[]) => hub.send(ws, { t: 'search.results', q: asked, channelId: msg.channelId, messages });
   const readable = hub.readableChannels(me);
   const scope = typeof msg.channelId === 'string' && msg.channelId ? [msg.channelId].filter((c) => readable.includes(c)) : readable;
   if (!scope.length) throw new ClientError('no_channel', 'That channel does not exist.');
-  where.push(`channel_id IN (${scope.map(() => '?').join(',')})`);
-  args.push(...scope);
-  let words = 0;
-  for (const token of q.match(/(?:[^\s"]+|"[^"]*")+/g) ?? []) {
-    const [, key, value] = token.match(/^(from|has):(.+)$/i) ?? [];
-    if (key?.toLowerCase() === 'from') {
-      const name = value.replace(/^"|"$/g, '');
-      const ids = hub.users().filter((u) => u.name.toLowerCase().startsWith(name.toLowerCase())).map((u) => u.id);
-      const all = [...ids, ...hub.sql.exec<{ alias: string }>('SELECT alias FROM user_aliases').toArray().filter((a) => ids.includes(hub.canonical(a.alias))).map((a) => a.alias)];
-      if (!all.length) return hub.send(ws, { t: 'search.results', q, channelId: msg.channelId, messages: [] });
-      where.push(`user_id IN (${all.map(() => '?').join(',')})`);
-      args.push(...all);
-    } else if (key?.toLowerCase() === 'has') {
-      const what = value.toLowerCase();
-      if (what.startsWith('image') || what.startsWith('picture')) where.push('image IS NOT NULL');
-      else if (what.startsWith('gif')) where.push('gif IS NOT NULL');
-      else if (what.startsWith('link')) where.push("body LIKE '%http%'");
-    } else {
-      const word = token.replace(/^"|"$/g, '').toLowerCase();
-      if (!word) continue;
-      where.push("lower(body) LIKE ? ESCAPE '\\'");
-      args.push(`%${word.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
-      words++;
-    }
+  const { words, from, has } = searchTerms(q);
+  if (!words.length && !from.length && !has.length) return found([]);
+  const where: string[] = ['deleted_at IS NULL', "body NOT LIKE 'e1:%'", `channel_id IN (${scope.map(() => '?').join(',')})`];
+  const args: (string | number)[] = [...scope];
+  for (const name of from) {
+    const ids = hub.users().filter((u) => fromMatches(name, u.name)).map((u) => u.id);
+    const all = [...ids, ...hub.sql.exec<{ alias: string }>('SELECT alias FROM user_aliases').toArray().filter((a) => ids.includes(hub.canonical(a.alias))).map((a) => a.alias)];
+    if (!all.length) return found([]);
+    where.push(`user_id IN (${all.map(() => '?').join(',')})`);
+    args.push(...all);
   }
-  if (where.length === 3 && !words) return hub.send(ws, { t: 'search.results', q, channelId: msg.channelId, messages: [] });
-  const rows = hub.sql
-    .exec<MessageRow>(
-      `SELECT ${MESSAGE_COLUMNS} FROM messages
-       WHERE ${where.join(' AND ')} ORDER BY ts DESC LIMIT 50`,
-      ...args,
-    )
-    .toArray();
-  hub.send(ws, { t: 'search.results', q, channelId: msg.channelId, messages: present(hub, rows) });
+  for (const what of has) where.push(what === 'link' ? "body LIKE '%http%'" : `${what} IS NOT NULL`);
+  // The database narrows it down and the check below decides, so the longest few words are enough here.
+  for (const word of [...words].sort((x, y) => y.length - x.length).slice(0, SEARCH_WORDS)) {
+    where.push("body LIKE ? ESCAPE '\\'");
+    args.push(likePattern(word));
+  }
+  const rows: MessageRow[] = [];
+  for (const row of hub.sql.exec<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM messages WHERE ${where.join(' AND ')} ORDER BY ts DESC`, ...args)) {
+    const body = row.body.toLowerCase();
+    if (words.every((w) => body.includes(w)) && rows.push(row) === 50) break;
+  }
+  found(present(hub, rows));
 }
 
 export function onPin(hub: HubHost, me: Attachment, msg: Extract<ClientMessage, { t: 'pin' }>) {

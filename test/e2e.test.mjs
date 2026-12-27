@@ -74,6 +74,8 @@ const browser = await chromium.launch({
     // Screen sharing for real (no stub): the picker picks the whole (fake) screen by itself.
     '--auto-select-desktop-capture-source=Entire screen',
     '--enable-usermedia-screen-capturing',
+    // Screen shares are compressed in software: the machine's own video encoder stays out of the tests.
+    '--disable-accelerated-video-encode',
   ],
 });
 
@@ -237,6 +239,23 @@ const voiceReset = (page) => page.evaluate(() => {
 }).catch(() => {});
 globalThis.pageB = b;
 
+/** A connection that died without a word (a laptop that slept): it looks open, but nothing goes out or comes in any more. */
+const goSilent = (page) => page.evaluate(() => {
+  globalThis.__send = WebSocket.prototype.send;
+  WebSocket.prototype.send = function () {
+    this.onmessage = () => {};
+  };
+  yap.ui.send({ t: 'typing', channelId: 'general' });
+});
+/** The page notices, and connects again. */
+const wakeUp = async (page) => {
+  await page.evaluate(() => {
+    WebSocket.prototype.send = globalThis.__send;
+    yap.ui.dropSocket();
+  });
+  await page.waitForFunction(() => yap.state.status === 'online' && yap.state.history.get(yap.settings.channel)?.loading === false, null, { timeout: 15000 });
+};
+
 await test('same person on a new device: sign in with name + password', async () => {
   const ctx = await newContext({ viewport: { width: 1280, height: 800 } }, 'Ben, 2nd device');
   const page = await ctx.newPage();
@@ -306,6 +325,31 @@ await test('edit your message: ↑ in an empty box, Enter saves, others see (edi
   await b.waitForSelector(`.msg .body:has-text("${text} (fixed)") .edited`, { timeout: 5000 });
   assert.equal(await a.isHidden('#edit-bar'), true);
   assert.equal(await a.inputValue('#input'), '');
+});
+
+await test('an edit survives a reconnect, also when the message is too old for the page the chat loads again', async () => {
+  const text = `edit me later ${Date.now()}`;
+  await a.fill('#input', text);
+  await a.press('#input', 'Enter');
+  await b.waitForSelector(`.msg .body:text("${text}")`, { timeout: 5000 });
+  await a.waitForFunction((t) => yap.state.history.get('general')?.messages.some((m) => m.body === t), text, { timeout: 5000 });
+  await a.press('#input', 'ArrowUp');
+  await a.waitForSelector('#edit-bar:not([hidden])');
+  await a.fill('#input', `${text} (fixed)`);
+  const sid = await a.evaluate(() => {
+    const was = yap.state.sid;
+    yap.ui.dropSocket();
+    return was;
+  });
+  await a.waitForFunction((was) => yap.state.status === 'online' && yap.state.sid !== was && yap.state.history.get('general')?.messages.length, sid, { timeout: 15000 });
+  await a.evaluate((t) => { // as if 50 newer ones had come
+    const h = yap.state.history.get('general');
+    h.messages = h.messages.filter((m) => m.body !== t);
+  }, text);
+  assert.equal(await a.inputValue('#input'), `${text} (fixed)`, 'still being edited');
+  await a.press('#input', 'Enter');
+  await b.waitForSelector(`.msg .body:has-text("${text} (fixed)") .edited`, { timeout: 5000 });
+  assert.equal(await a.isHidden('#edit-bar'), true);
 });
 
 await test('Settings › Invite: make a personal link; Places: add a link everyone sees', async () => {
@@ -938,6 +982,16 @@ await test('encrypted Personal space: set a passcode, notes are sealed, the serv
   await a.fill('#vault-form input[name=pass]', 'green ocean lamp 7');
   await a.click('#vault-ok');
   await a.waitForSelector(`.msg .body:text("${secret}")`, { timeout: 15000 });
+  // An edit of a note on a connection that had died: it goes again, still sealed.
+  const id = await a.evaluate(() => yap.state.history.get(yap.settings.channel).messages.at(-1).id);
+  await goSilent(a);
+  await a.evaluate((m) => document.querySelector(`[data-action="edit-message"][data-id="${m}"]`).click(), id);
+  await a.fill('#input', `${secret}, upstairs`);
+  await a.press('#input', 'Enter');
+  await a.waitForFunction(() => yap.state.edits.size === 1, null, { timeout: 5000 });
+  await wakeUp(a);
+  for (const p of [a2, a]) await p.waitForSelector(`.msg .body:text("${secret}, upstairs")`, { timeout: 15000 });
+  assert.ok(await a2.evaluate((m) => yap.state.history.get(yap.settings.channel).messages.find((x) => x.id === m).body.startsWith('e1:'), id), 'sealed');
   await a2.context().close();
   await a.click('[data-action="open-channel"][data-id="general"]');
   assert.equal(await a.isDisabled('#input'), false, 'other channels never lock');
@@ -1024,6 +1078,23 @@ await test('search finds a message and jumps to it; pins show up for everyone', 
   await b.click('#search-form input[value=here]');
   await b.fill('#search-input', word);
   await b.waitForSelector(`#search-results .result-text mark:text("${word}")`, { timeout: 5000 });
+  // A second word marks too, and never inside the first one's tags.
+  await b.fill('#search-input', `${word} a`);
+  await b.waitForFunction((w) => {
+    const text = document.querySelector('#search-results .result-text');
+    return text?.querySelectorAll('mark').length > 1 && !text.textContent.includes('mark>') && text.textContent.includes(w);
+  }, word, { timeout: 5000 });
+  await b.fill('#search-input', word);
+  await b.waitForFunction(() => document.querySelectorAll('#search-results .result-text mark').length === 1, null, { timeout: 5000 });
+  // Searching faster than the server allows waits its turn; it never stays on “Searching…”.
+  for (let i = 0; i < 9; i++) {
+    await b.fill('#search-input', `${word} ${'tart'.slice(0, (i % 4) + 1)}`);
+    await b.press('#search-input', 'Enter');
+  }
+  await b.fill('#search-input', word);
+  await b.press('#search-input', 'Enter');
+  await b.waitForSelector('#search-results li:has-text("Searching")', { timeout: 1000 });
+  await b.waitForFunction(() => document.querySelectorAll('#search-results .result-text mark').length === 1, null, { timeout: 8000 });
   await b.screenshot({ path: path.join(OUT, 'desktop-search.png') });
   await b.click('#search-results [data-action="open-result"]');
   await b.waitForSelector('.msg.flash', { timeout: 5000 });
@@ -1280,7 +1351,8 @@ await test('the installed app’s badge counts your unread @mentions', async () 
   await page.goto(BASE);
   await page.waitForFunction(() => yap.state.status === 'online', null, { timeout: 15000 });
   const mine = await page.evaluate(() => `p_${yap.settings.uid}`);
-  await page.click(`[data-action="open-channel"][data-id="${mine}"]`);
+  // Neither of his two windows is showing general (what one of them shows is read in both).
+  for (const p of [b, page]) await p.click(`[data-action="open-channel"][data-id="${mine}"]`);
   await a.evaluate((t) => yap.ui.send({ t: 'send', channelId: 'general', body: t }), `@Ben badge me ${RUN}`);
   await page.waitForFunction(() => window.badges.at(-1) === 1, null, { timeout: 5000 });
   await a.evaluate((t) => yap.ui.send({ t: 'send', channelId: 'general', body: t }), `@Ben and again ${RUN}`);
@@ -1316,6 +1388,158 @@ await test('mentions while you were away: the badge comes back after a reload; C
   await b.click('[data-action="open-channel"][data-id="general"]');
 });
 
+await test('two Yap windows in one browser: neither puts back what the other changed, and what you read in one is read in the other', async () => {
+  const mine = await b.evaluate(() => `p_${yap.settings.uid}`);
+  await b.click('[data-action="open-channel"][data-id="general"]');
+  const other = await b.context().newPage(); // a second tab, or the installed app beside it
+  await other.goto(BASE);
+  await other.waitForFunction(() => yap.state.status === 'online', null, { timeout: 15000 });
+  const stored = () => b.evaluate(() => JSON.parse(localStorage.getItem('yap.settings')));
+  // Ben picks things in his first window: the theme, and how loud Ada is.
+  const before = await b.evaluate(() => yap.settings.theme);
+  const theme = before === 'light' ? 'dark' : 'light';
+  await b.evaluate((t) => yap.ui.setTheme(t), theme);
+  // The second one has its own copy of the settings from when it opened, and saves something of its own.
+  await other.click(`[data-action="open-channel"][data-id="${mine}"]`);
+  assert.equal((await stored()).channel, mine, 'the second window saved where it is');
+  assert.equal((await stored()).theme, theme, 'and left the theme alone');
+  // A message to general, which neither shows now: unread in both; read in one, it's read in the other.
+  await b.click(`[data-action="open-channel"][data-id="${mine}"]`);
+  await a.evaluate((t) => yap.ui.send({ t: 'send', channelId: 'general', body: t }), `@Ben two windows ${RUN}`);
+  const badge = '[data-action="open-channel"][data-id="general"].unread .mention-badge';
+  for (const p of [b, other]) await p.waitForSelector(badge, { timeout: 5000 });
+  await other.click('[data-action="open-channel"][data-id="general"]');
+  await b.waitForFunction(() => !document.querySelector('[data-action="open-channel"][data-id="general"]:is(.unread, :has(.mention-badge))'), null, { timeout: 5000 });
+  const readTo = (await stored()).lastRead.general;
+  // Something this window saves later never takes a read mark back.
+  await b.evaluate((t) => yap.ui.setTheme(t), before);
+  assert.equal((await stored()).lastRead.general, readTo);
+  assert.equal((await stored()).theme, before);
+  await other.close();
+  await b.click('[data-action="open-channel"][data-id="general"]');
+});
+
+await test('a tab whose sign-in was replaced in another tab of the browser uses the new one, instead of signing them all out', async () => {
+  const other = await b.context().newPage();
+  await other.goto(BASE);
+  await other.waitForFunction(() => yap.state.status === 'online', null, { timeout: 15000 });
+  const [uid, token] = await other.evaluate(() => [yap.settings.uid, yap.settings.token]);
+  await other.evaluate(() => {
+    globalThis.__sid = yap.state.sid;
+    yap.settings.token = 'x'.repeat(43); // the one this tab still has from before
+    yap.ui.dropSocket();
+  });
+  await other.waitForFunction(() => yap.state.status === 'online' && yap.state.sid !== globalThis.__sid, null, { timeout: 15000 });
+  assert.deepEqual(await other.evaluate(() => [yap.settings.uid, yap.settings.token]), [uid, token]);
+  assert.equal(await b.evaluate(() => JSON.parse(localStorage.getItem('yap.settings')).token), token, 'still saved');
+  assert.equal(await other.evaluate(() => document.getElementById('welcome-dialog').open), false);
+  await other.close();
+});
+
+await test('someone else signs in (in another tab, or in the one left at the sign-in form): what the last person was still sending, had typed or unlocked is never theirs', async () => {
+  for (const where of ['another tab', 'this tab']) {
+    const ctx = await newContext({ viewport: { width: 1000, height: 700 } }, `shared browser, ${where}`);
+    const left = await ctx.newPage();
+    await left.goto(`${BASE}/#key=${encodeURIComponent(KEY)}`);
+    await settle(left, 'Dora');
+    const dora = await left.evaluate(() => yap.settings.uid);
+    // Dora's tab loses its connection with a message, a picture and an edit waiting, and a draft elsewhere.
+    const text = `only from Dora, ${where} ${RUN}`;
+    await left.evaluate((t) => yap.ui.send({ t: 'send', channelId: 'general', body: `${t}: before` }), text);
+    const mine = await left.waitForFunction((t) => yap.state.history.get('general')?.messages.find((m) => m.body === t)?.id, `${text}: before`, { timeout: 5000 }).then((h) => h.jsonValue());
+    await goSilent(left);
+    await left.fill('#input', text);
+    await left.press('#input', 'Enter');
+    await left.evaluate(([id, t]) => {
+      document.querySelector(`[data-action="edit-message"][data-id="${id}"]`).click();
+      document.querySelector('#input').value = `${t}: edited`;
+      document.querySelector('#composer').requestSubmit();
+      yap.state.drafts.set(`p_${yap.settings.uid}`, `${t}: draft`);
+      document.querySelector('#input').value = `${t}: typed`;
+      globalThis.doras = true;
+    }, [mine, text]);
+    assert.deepEqual(await left.evaluate(() => [yap.state.outbox.length, yap.state.edits.size]), [1, 1], 'waiting');
+    const signOut = (page) => page.evaluate(() => {
+      yap.ui.send({ t: 'account.signout' });
+      localStorage.setItem('yap.settings', JSON.stringify({ ...JSON.parse(localStorage.getItem('yap.settings')), token: '', name: '', uid: '' }));
+      setTimeout(() => location.reload(), 300);
+    });
+    const tab = await ctx.newPage();
+    await tab.goto(BASE);
+    await tab.waitForFunction(() => yap.state.status === 'online', null, { timeout: 15000 });
+    await signOut(tab);
+    await tab.waitForSelector('#welcome-dialog[open]', { timeout: 15000 });
+    if (where === 'another tab') await settle(tab, 'Cyrus');
+    else await tab.close();
+    // Her tab connects again.
+    await left.evaluate(() => {
+      WebSocket.prototype.send = globalThis.__send;
+      yap.ui.dropSocket();
+    });
+    if (where === 'this tab') {
+      await left.waitForSelector('#welcome-dialog[open]', { timeout: 15000 });
+      await settle(left, 'Cyrus');
+    }
+    await left.waitForFunction((uid) => globalThis.yap?.state.status === 'online' && yap.settings.uid !== uid && !globalThis.doras && yap.state.history.get('general')?.loading === false, dora, { timeout: 15000 });
+    assert.deepEqual(await left.evaluate(() => [yap.state.users.get(yap.settings.uid).name, yap.state.outbox.length, yap.state.edits.size, yap.state.drafts.size, document.querySelector('#input').value]), ['Cyrus', 0, 0, 0, ''], where);
+    await left.evaluate((t) => yap.ui.send({ t: 'send', channelId: 'general', body: t }), `${where} is mine now ${RUN}`);
+    await a.waitForFunction((t) => yap.state.history.get('general')?.messages.some((m) => m.body === t), `${where} is mine now ${RUN}`, { timeout: 5000 });
+    assert.deepEqual(await a.evaluate((t) => yap.state.history.get('general').messages.filter((m) => m.body.startsWith(t)).map((m) => m.body), text), [`${text}: before`], 'nothing of hers went out as someone else');
+    await ctx.close();
+  }
+});
+
+await test('a sign-in link kept for later signs a used page in as someone else: it starts clean, and still asks whether that is you', async () => {
+  const pass = await a.evaluate(() => new Promise((resolve) => {
+    yap.state.handoffWaiter = resolve;
+    yap.ui.send({ t: 'device.handoff' });
+  }));
+  const ctx = await newContext({ viewport: { width: 900, height: 640 } }, 'a kept sign-in link');
+  const p = await ctx.newPage();
+  await p.goto(`${BASE}/#key=${encodeURIComponent(KEY)}`);
+  await settle(p, 'Dora');
+  await p.goto('about:blank');
+  await p.goto(`${BASE}/#key=${encodeURIComponent(KEY)}&handoff=${encodeURIComponent(pass)}`);
+  await p.waitForFunction(() => globalThis.yap?.state.status === 'online', null, { timeout: 15000 });
+  assert.equal(await p.evaluate(() => yap.state.users.get(yap.settings.uid).name), 'Dora', 'still her: she was signed in');
+  await p.evaluate(() => {
+    globalThis.doras = true;
+    localStorage.setItem('yap.settings', JSON.stringify({ ...yap.settings, token: 'x'.repeat(43) }));
+    yap.settings.token = 'x'.repeat(43); // (signed out from another device)
+    yap.ui.dropSocket();
+  });
+  await p.waitForSelector('#confirm-dialog[open]', { timeout: 15000 });
+  assert.equal(await p.textContent('#confirm-title'), 'Signed in as Ada');
+  assert.equal(await p.evaluate(() => globalThis.doras), undefined, 'a new page');
+  await p.click('#confirm-cancel');
+  await p.waitForSelector('#welcome-dialog[open]', { timeout: 10000 });
+  assert.equal(await p.evaluate(() => yap.settings.token), '', 'not me: signed out again');
+  await ctx.close();
+});
+
+await test('the same person signing in again in a tab that was signed out keeps what was still waiting, and it goes out', async () => {
+  const ctx = await newContext({ viewport: { width: 1000, height: 700 } }, 'signed out and in again');
+  const page = await ctx.newPage();
+  await page.goto(`${BASE}/#key=${encodeURIComponent(KEY)}`);
+  await settle(page, 'Dora');
+  await goSilent(page);
+  const text = `still from Dora ${RUN}`;
+  await page.fill('#input', text);
+  await page.press('#input', 'Enter');
+  await page.evaluate(() => {
+    globalThis.doras = true;
+    localStorage.setItem('yap.settings', JSON.stringify({ ...yap.settings, token: '' }));
+    yap.settings.token = 'x'.repeat(43); // (signed out from another device)
+    WebSocket.prototype.send = globalThis.__send;
+    yap.ui.dropSocket();
+  });
+  await page.waitForSelector('#welcome-dialog[open]', { timeout: 15000 });
+  await settle(page, 'Dora');
+  await a.waitForFunction((t) => yap.state.history.get('general')?.messages.some((m) => m.body === t), text, { timeout: 5000 });
+  assert.equal(await page.evaluate(() => globalThis.doras), true, 'in the same page');
+  await ctx.close();
+});
+
 await test('quiet hours: Settings › Notifications saves them on the server', async () => {
   await a.click('[data-action="open-settings"]');
   await a.click('#settings-tabs [role=tab]:text-is("Notifications")');
@@ -1349,6 +1573,53 @@ await test('unread: a channel you are not in lights up (dot, bright name) until 
   await b.waitForFunction(() => !document.querySelector('[data-action="open-channel"][data-id="general"] .unread-dot'));
 });
 
+await test('a new message deleted before you read it takes its dot and its mention badge with it; what is still there keeps them', async () => {
+  const mine = await b.evaluate(() => `p_${yap.settings.uid}`);
+  await a.click('[data-action="open-channel"][data-id="general"]');
+  await b.click('[data-action="open-channel"][data-id="general"]');
+  await b.click(`[data-action="open-channel"][data-id="${mine}"]`);
+  const post = async (text) => {
+    await a.evaluate((t) => yap.ui.send({ t: 'send', channelId: 'general', body: t }), text);
+    return a.waitForFunction((t) => yap.state.history.get('general').messages.find((m) => m.body === t)?.id, text, { timeout: 5000 }).then((h) => h.jsonValue());
+  };
+  const row = '[data-action="open-channel"][data-id="general"]';
+  const first = await post(`@Ben never mind 1 ${RUN}`);
+  const second = await post(`@Ben never mind 2 ${RUN}`);
+  await b.waitForSelector(`${row}.unread .mention-badge:text-is("2")`, { timeout: 5000 });
+  await a.evaluate((id) => yap.ui.send({ t: 'delete', id }), first);
+  await b.waitForSelector(`${row}.unread .mention-badge:text-is("1")`, { timeout: 5000 });
+  await a.evaluate((id) => yap.ui.send({ t: 'delete', id }), second);
+  await b.waitForFunction((s) => !document.querySelector(`${s}:is(.unread, :has(.mention-badge))`), row, { timeout: 5000 });
+  assert.doesNotMatch(await b.title(), /^\(\d+\)/, 'and the tab title counts nothing');
+});
+
+await test('many unread messages deleted one after the other: no "Slow down a little." for whoever hadn\'t read them, and the dot goes with the last one', async () => {
+  const mine = await b.evaluate(() => `p_${yap.settings.uid}`);
+  await a.click('[data-action="open-channel"][data-id="general"]');
+  await b.click('[data-action="open-channel"][data-id="general"]');
+  await b.click(`[data-action="open-channel"][data-id="${mine}"]`);
+  const ids = [];
+  for (let i = 0; i < 8; i++) {
+    const text = `@Ben oops ${i} ${RUN}`;
+    await a.evaluate((t) => yap.ui.send({ t: 'send', channelId: 'general', body: t }), text);
+    ids.push(await a.waitForFunction((t) => yap.state.history.get('general').messages.find((m) => m.body === t)?.id, text, { timeout: 5000 }).then((h) => h.jsonValue()));
+  }
+  const row = '[data-action="open-channel"][data-id="general"]';
+  await b.waitForSelector(`${row}.unread .mention-badge:text-is("8")`, { timeout: 5000 });
+  await b.evaluate(() => {
+    globalThis.said = [];
+    const box = document.getElementById('toast');
+    globalThis.saying = new MutationObserver(() => globalThis.said.push(box.textContent));
+    globalThis.saying.observe(box, { childList: true, characterData: true, subtree: true });
+  });
+  for (const id of ids) {
+    await a.evaluate((i) => yap.ui.send({ t: 'delete', id: i }), id);
+    await a.waitForTimeout(1300);
+  }
+  await b.waitForFunction((s) => !document.querySelector(`${s}:is(.unread, :has(.mention-badge))`), row, { timeout: 12_000 });
+  assert.deepEqual(await b.evaluate(() => (globalThis.saying.disconnect(), globalThis.said)), []);
+});
+
 await test('a place covers the chat: a message to your open channel meanwhile is unread (dot, mention badge), and "New since" marks it when you come back', async () => {
   await b.click('[data-action="open-channel"][data-id="general"]');
   await b.click('[data-action="open-view"][data-view="when"]');
@@ -1363,6 +1634,32 @@ await test('a place covers the chat: a message to your open channel meanwhile is
   await a.evaluate((t) => yap.ui.send({ t: 'send', channelId: 'general', body: t }), `@Ben and now you see it ${RUN}`);
   await b.waitForSelector(`.msg .body:has-text("and now you see it ${RUN}")`, { timeout: 5000 });
   assert.ok(!(await b.evaluate(() => yap.state.mentions.get('general'))), 'no badge for what you are reading');
+});
+
+await test('just after midnight, last night was yesterday: Your devices and "New since" say so (it was "today, 11:50 PM")', async () => {
+  // Ben last read general, and signed in somewhere, at 11:50 last night.
+  const lastNight = await b.evaluate(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 50).getTime();
+  });
+  const shown = await b.evaluate(async (ts) => {
+    const { renderDevices } = await import('/js/app/account.js');
+    const before = yap.state.devices;
+    yap.state.devices = [{ id: 'x', client: 'web', label: 'Chrome on Mac', createdAt: ts, lastSeen: ts, scope: 'full' }];
+    renderDevices();
+    const text = document.querySelector('#devices-list .sub').textContent;
+    yap.state.devices = before;
+    return text.replace(/\s+/g, ' ');
+  }, lastNight);
+  assert.equal(shown, 'Signed in yesterday, 11:50 PM · last used yesterday, 11:50 PM');
+  const mine = await b.evaluate(() => `p_${yap.settings.uid}`);
+  await b.click(`[data-action="open-channel"][data-id="${mine}"]`);
+  await a.evaluate((t) => yap.ui.send({ t: 'send', channelId: 'general', body: t }), `good morning ${RUN}`);
+  await b.waitForSelector('[data-action="open-channel"][data-id="general"].unread', { timeout: 5000 });
+  await b.evaluate((ts) => (yap.settings.lastRead.general = ts), lastNight);
+  await b.click('[data-action="open-channel"][data-id="general"]');
+  await b.waitForSelector('#new-divider', { timeout: 5000 });
+  assert.equal((await b.textContent('#new-divider')).replace(/\s+/g, ' '), 'New since yesterday, 11:50 PM');
 });
 
 await test("What's new opens with highlights from the past week, and older ones drop off", async () => {
@@ -1412,7 +1709,281 @@ await test('offline: a message you send waits, says so, and goes out when you ar
   assert.equal(await a.locator('.pending-note').count(), 0);
 });
 
-await test('12 messages in a burst: the server takes 10 and says slow down, the rest go out a moment later, each once, in order', async () => {
+await test('offline: what can’t wait for the connection says so: a reaction, a vote, a pin, a delete, and never "Signed out everywhere else"', async () => {
+  await a.click('[data-action="open-channel"][data-id="general"]');
+  const text = `react to me ${RUN}`;
+  await a.fill('#input', text);
+  await a.press('#input', 'Enter');
+  await a.waitForSelector(`.msg:not(.pending) .body:text-is("${text}")`, { timeout: 5000 });
+  await a.fill('#input', `/poll Offline ${RUN}? | yes | no`);
+  await a.press('#input', 'Enter');
+  await a.waitForSelector(`.msg:has(.poll-option) .body:text-is("Offline ${RUN}?")`, { timeout: 5000 });
+  const id = await a.evaluate((t) => yap.state.history.get('general').messages.find((m) => m.body === t).id, text);
+  // The network swallows every new connection (no console errors, unlike setOffline, however long this takes).
+  await a.evaluate(() => {
+    globalThis.__WebSocket = WebSocket;
+    globalThis.WebSocket = class { static CONNECTING = 0; static OPEN = 1; readyState = 0; send() {} close() {} };
+    yap.ui.dropSocket();
+  });
+  await a.waitForFunction(() => yap.state.status === 'offline', null, { timeout: 5000 });
+  const says = async (what, act) => {
+    await a.evaluate(() => (document.getElementById('toast').hidden = true));
+    await act();
+    await a.waitForSelector('#toast:not([hidden]):has-text("Not connected right now")', { timeout: 3000 }).catch(() => assert.fail(`${what} says nothing`));
+  };
+  const click = (selector) => a.evaluate((s) => document.querySelector(s).click(), selector);
+  await says('a pin', () => click(`[data-action="pin-message"][data-id="${id}"]`));
+  await says('a vote', () => a.locator('.msg', { has: a.locator(`.body:text-is("Offline ${RUN}?")`) }).locator('.poll-option').first().click());
+  await says('a reaction', async () => {
+    await click(`[data-action="react-open"][data-id="${id}"]`);
+    await a.locator('#react-picker .emoji-tile.uni').first().click();
+  });
+  await says('a delete', async () => {
+    await a.locator('.msg', { has: a.locator(`.body:text-is("${text}")`) }).hover();
+    await click(`[data-action="delete-message"][data-id="${id}"]`);
+    await a.click('#confirm-ok');
+  });
+  await says('signing out everywhere else', async () => {
+    await a.evaluate(() => {
+      const button = Object.assign(document.createElement('button'), { type: 'button', id: 'test-signout-others' });
+      button.dataset.action = 'signout-others';
+      document.body.append(button);
+      button.click();
+      button.remove();
+    });
+    await a.click('#confirm-ok');
+  });
+  await a.evaluate(() => {
+    if (document.getElementById('devices-dialog').open) document.getElementById('devices-dialog').close();
+    globalThis.WebSocket = globalThis.__WebSocket;
+    yap.ui.dropSocket();
+  });
+  await a.waitForFunction(() => yap.state.status === 'online', null, { timeout: 15000 });
+  await a.waitForSelector(`.msg:not(.pending) .body:text-is("${text}")`, { timeout: 5000 }); // nothing was deleted, now or later
+});
+
+await test('an edit sent on a connection that had died without a word goes out once it is back; never over a newer edit from another device, nor onto a deleted message', async () => {
+  await a.click('[data-action="open-channel"][data-id="general"]');
+  const phone = await a.context().newPage(); // Ada's other device
+  await phone.goto(BASE);
+  await phone.waitForFunction(() => yap.state.status === 'online', null, { timeout: 15000 });
+  const ids = {};
+  for (const name of ['kept', 'changed', 'deleted']) {
+    await a.fill('#input', `${name} ${RUN}`);
+    await a.press('#input', 'Enter');
+    for (const p of [a, b]) await p.waitForSelector(`.msg:not(.pending) .body:text-is("${name} ${RUN}")`, { timeout: 5000 });
+    ids[name] = await b.evaluate((t) => yap.state.history.get('general').messages.find((m) => m.body === t).id, `${name} ${RUN}`);
+  }
+  await goSilent(a);
+  for (const name of ['kept', 'changed', 'deleted']) {
+    await a.evaluate((id) => document.querySelector(`[data-action="edit-message"][data-id="${id}"]`).click(), ids[name]);
+    await a.fill('#input', `${name} from the laptop ${RUN}`);
+    await a.press('#input', 'Enter');
+  }
+  // Meanwhile, on the phone, he changes one of them and deletes another.
+  await phone.evaluate(([id, body]) => yap.ui.send({ t: 'edit', id, body }), [ids.changed, `changed on the phone ${RUN}`]);
+  await phone.evaluate((id) => yap.ui.send({ t: 'delete', id }), ids.deleted);
+  await b.waitForSelector(`.msg .body:text("changed on the phone ${RUN}")`, { timeout: 5000 });
+  await b.waitForSelector(`.msg .body:text("deleted ${RUN}")`, { state: 'detached', timeout: 5000 });
+  await wakeUp(a);
+  for (const p of [b, a]) await p.waitForSelector(`.msg .body:text("kept from the laptop ${RUN}")`, { timeout: 5000 }).catch(() => assert.fail('the edit is lost'));
+  // The other two say they weren't saved, the changed one with what he'd written.
+  await a.waitForSelector(`.local-note:has-text("changed somewhere else"):has-text("changed from the laptop ${RUN}")`, { timeout: 5000 });
+  await a.waitForSelector('.local-note:has-text("deleted")', { timeout: 5000 });
+  for (const p of [a, b, phone]) {
+    const texts = await p.evaluate((run) => yap.state.history.get('general').messages.map((m) => m.body).filter((t) => /^(kept|changed|deleted) /.test(t) && t.endsWith(run)), RUN);
+    assert.deepEqual(texts, [`kept from the laptop ${RUN}`, `changed on the phone ${RUN}`]);
+  }
+  assert.equal(await a.evaluate(() => yap.state.edits.size), 0, 'nothing left waiting');
+  await a.screenshot({ path: path.join(OUT, 'desktop-edit-not-saved.png') });
+  // Two edits of one message right after each other (the second while the first is on its way): the last one stays.
+  for (const text of ['first', 'second']) {
+    await a.evaluate((id) => document.querySelector(`[data-action="edit-message"][data-id="${id}"]`).click(), ids.kept);
+    await a.evaluate((t) => {
+      document.querySelector('#input').value = t;
+      document.querySelector('#composer').requestSubmit();
+    }, `${text} edit in a row ${RUN}`);
+  }
+  await b.waitForSelector(`.msg .body:text("second edit in a row ${RUN}")`, { timeout: 5000 });
+  await a.waitForFunction(() => !yap.state.edits.size, null, { timeout: 5000 });
+  await a.waitForSelector(`.msg .body:text("second edit in a row ${RUN}")`, { timeout: 5000 });
+  await phone.close();
+});
+
+await test('an edit you had open while your other device changed the message is never saved over that; it says so, with what you wrote', async () => {
+  await a.click('[data-action="open-channel"][data-id="general"]');
+  const phone = await a.context().newPage(); // Ada's other device
+  await phone.goto(BASE);
+  await phone.waitForFunction(() => yap.state.status === 'online', null, { timeout: 15000 });
+  const shows = (page, id, body) => page.waitForFunction(([i, t]) => yap.state.history.get('general')?.messages.find((m) => m.id === i)?.body === t, [id, body], { timeout: 5000 });
+  const edit = (id) => a.evaluate((i) => document.querySelector(`[data-action="edit-message"][data-id="${i}"]`).click(), id);
+  const ids = {};
+  for (const name of ['arrives', 'reconnects', 'untouched', 'again']) {
+    await a.fill('#input', `${name} plan ${RUN}`);
+    await a.press('#input', 'Enter');
+    await a.waitForSelector(`.msg:not(.pending) .body:text-is("${name} plan ${RUN}")`, { timeout: 5000 });
+    ids[name] = await a.evaluate((t) => yap.state.history.get('general').messages.find((m) => m.body === t).id, `${name} plan ${RUN}`);
+  }
+  for (const name of ['arrives', 'reconnects']) {
+    await edit(ids[name]);
+    if (name === 'reconnects') await goSilent(a);
+    await phone.evaluate(([id, body]) => yap.ui.send({ t: 'edit', id, body }), [ids[name], `${name} new plan ${RUN}`]);
+    await shows(b, ids[name], `${name} new plan ${RUN}`);
+    if (name === 'reconnects') await wakeUp(a);
+    await shows(a, ids[name], `${name} new plan ${RUN}`); // behind the edit, which stays open
+    assert.equal(await a.inputValue('#input'), `${name} plan ${RUN}`);
+    await a.fill('#input', `${name} plan, fixed ${RUN}`);
+    await a.press('#input', 'Enter');
+    await a.waitForSelector(`.local-note:has-text("changed somewhere else"):has-text("${name} plan, fixed ${RUN}")`, { timeout: 5000 }).catch(() => assert.fail(`${name}: nothing says it wasn't saved`));
+    for (const p of [a, b, phone]) await shows(p, ids[name], `${name} new plan ${RUN}`);
+  }
+  // Nothing changed in the box: nothing to save, and nothing to say.
+  await edit(ids.untouched);
+  await phone.evaluate(([id, body]) => yap.ui.send({ t: 'edit', id, body }), [ids.untouched, `untouched new plan ${RUN}`]);
+  await shows(a, ids.untouched, `untouched new plan ${RUN}`);
+  await a.press('#input', 'Enter');
+  assert.equal(await a.isHidden('#edit-bar'), true);
+  assert.equal(await a.evaluate(() => yap.state.edits.size), 0);
+  await shows(a, ids.untouched, `untouched new plan ${RUN}`);
+  // Your own last edit, answered while you're already changing it again, isn't somebody else's.
+  await edit(ids.again);
+  await a.evaluate(([id, text]) => {
+    document.querySelector('#input').value = text;
+    document.querySelector('#composer').requestSubmit();
+    document.querySelector(`[data-action="edit-message"][data-id="${id}"]`).click();
+  }, [ids.again, `again plan 2 ${RUN}`]);
+  await a.waitForFunction(() => !yap.state.edits.size, null, { timeout: 5000 });
+  assert.equal(await a.isHidden('#edit-bar'), false);
+  await a.fill('#input', `again plan 3 ${RUN}`);
+  await a.press('#input', 'Enter');
+  await shows(b, ids.again, `again plan 3 ${RUN}`);
+  await a.waitForFunction(() => !yap.state.edits.size, null, { timeout: 5000 });
+  assert.equal(await a.locator(`.local-note:has-text("again plan")`).count(), 0);
+  await phone.close();
+});
+
+await test('search never stays on “Searching…”: a very long link, a search made offline, and one whose answer was lost with the connection', async () => {
+  await b.click('[data-action="open-channel"][data-id="general"]');
+  const link = `https://example.com/${RUN}/${'long-road-'.repeat(25)}end`;
+  assert.ok(link.length > 200);
+  await a.fill('#input', link);
+  await a.press('#input', 'Enter');
+  const found = '#search-results [data-action="open-result"]';
+  await b.waitForFunction((t) => yap.state.history.get('general')?.messages.some((m) => m.body === t), link, { timeout: 5000 });
+  await b.click('[data-action="search"]');
+  await b.fill('#search-input', link);
+  await b.waitForSelector(found, { timeout: 8000 }).catch(() => assert.fail('a link over 200 characters'));
+  // Offline (the network swallows every new connection).
+  await b.evaluate(() => {
+    globalThis.__WebSocket = WebSocket;
+    globalThis.WebSocket = class { static CONNECTING = 0; static OPEN = 1; readyState = 0; send() {} close() {} };
+    yap.ui.dropSocket();
+  });
+  await b.waitForFunction(() => yap.state.status === 'offline', null, { timeout: 5000 });
+  await b.fill('#search-input', `${RUN} https`);
+  await b.waitForSelector('#search-results li:has-text("Not connected right now")', { timeout: 3000 });
+  await b.evaluate(() => {
+    globalThis.WebSocket = globalThis.__WebSocket;
+    yap.ui.dropSocket();
+  });
+  await b.waitForSelector(found, { timeout: 15000 }).catch(() => assert.fail('searched offline'));
+  // On a connection that died without a word.
+  await goSilent(b);
+  await b.fill('#search-input', `${RUN} example`);
+  await b.waitForSelector('#search-results li:has-text("Searching")', { timeout: 3000 });
+  await wakeUp(b);
+  await b.waitForSelector(found, { timeout: 8000 }).catch(() => assert.fail('the answer was lost'));
+  await b.fill('#search-input', '');
+  await b.click('[data-action="close-search"]');
+});
+
+await test('closing the tab: the browser asks first while something you wrote is still waiting to go out, and only then', async () => {
+  const tab = await b.context().newPage();
+  await tab.goto(BASE);
+  await tab.waitForFunction(() => yap.state.status === 'online' && yap.state.history.get('general')?.loading === false, null, { timeout: 15000 });
+  /** Close it like a person would: does the browser ask? (Then stay.) */
+  const asks = async () => {
+    let asked = false;
+    const onDialog = (d) => {
+      asked = d.type() === 'beforeunload';
+      return d.dismiss();
+    };
+    tab.on('dialog', onDialog);
+    await tab.close({ runBeforeUnload: true });
+    for (let i = 0; i < 20 && !asked && !tab.isClosed(); i++) await new Promise((r) => setTimeout(r, 100));
+    if (!tab.isClosed()) tab.off('dialog', onDialog);
+    return asked;
+  };
+  const write = async (text) => {
+    await tab.click('#input');
+    await tab.fill('#input', text);
+    await tab.press('#input', 'Enter');
+  };
+  // Offline, with a message waiting (the network swallows every new connection).
+  await tab.evaluate(() => {
+    globalThis.__WebSocket = WebSocket;
+    globalThis.WebSocket = class { static CONNECTING = 0; static OPEN = 1; readyState = 0; send() {} close() {} };
+    yap.ui.dropSocket();
+  });
+  await tab.waitForFunction(() => yap.state.status === 'offline', null, { timeout: 5000 });
+  const text = `don't lose me ${RUN}`;
+  await write(text);
+  await tab.waitForSelector('.msg.pending .pending-note', { timeout: 5000 });
+  assert.equal(await asks(), true, 'a message written offline is lost without a question');
+  // Back online it goes out, and there's nothing to ask about any more.
+  await tab.evaluate(() => {
+    globalThis.WebSocket = globalThis.__WebSocket;
+    yap.ui.dropSocket();
+  });
+  await a.waitForSelector(`.msg .body:text-is("${text}")`, { timeout: 15000 });
+  await tab.waitForSelector(`.msg:not(.pending) .body:text-is("${text}")`, { timeout: 5000 });
+  // On a connection that died without a word: a message, then an edit.
+  await goSilent(tab);
+  await write(`nor me ${RUN}`);
+  await tab.waitForTimeout(2200);
+  assert.equal(await asks(), true, 'nor one on a dead connection');
+  await wakeUp(tab);
+  await a.waitForSelector(`.msg .body:text-is("nor me ${RUN}")`, { timeout: 15000 });
+  await tab.waitForFunction(() => !yap.state.outbox.length, null, { timeout: 5000 });
+  await goSilent(tab);
+  await tab.press('#input', 'ArrowUp');
+  await write(`nor my edit ${RUN}`);
+  await tab.waitForTimeout(2200);
+  assert.equal(await asks(), true, 'nor an edit');
+  await wakeUp(tab);
+  await a.waitForSelector(`.msg .body:text("nor my edit ${RUN}")`, { timeout: 15000 });
+  await tab.waitForFunction(() => !yap.state.edits.size, null, { timeout: 5000 });
+  // Closing right after the last word went asks nothing, nor does something typed elsewhere and never sent.
+  await tab.click('[data-action="open-channel"][data-id^="p_"]');
+  await tab.fill('#input', 'half a thought');
+  await tab.click('[data-action="open-channel"][data-id="general"]');
+  await write(`bye ${RUN}`);
+  assert.equal(await asks(), false, 'nothing is waiting');
+  assert.ok(tab.isClosed());
+  await a.waitForSelector(`.msg .body:text-is("bye ${RUN}")`, { timeout: 5000 });
+});
+
+await test('a poll or a picture on its way as the connection dies still arrives, once', async () => {
+  const lost = `Lost on the way ${RUN}?`;
+  const arrived = `Arrived after all ${RUN}?`;
+  await a.evaluate(([lost, arrived]) => {
+    // The first gets nowhere, though the socket took it; the second arrives and its echo doesn't.
+    const real = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (data) {
+      if (!String(data).includes(lost)) real.call(this, data);
+    };
+    const poll = (body) => yap.ui.send({ t: 'send', channelId: 'general', body, poll: { options: ['Yes', 'No'] } });
+    poll(lost);
+    poll(arrived);
+    WebSocket.prototype.send = real;
+  }, [lost, arrived]);
+  await a.evaluate(() => yap.ui.dropSocket());
+  for (const q of [lost, arrived]) await b.waitForSelector(`.msg .body:has-text("${q}")`, { timeout: 15000 });
+  await a.waitForFunction(() => yap.state.status === 'online' && !yap.state.outbox.length, null, { timeout: 15000 });
+  for (const q of [lost, arrived]) assert.equal(await b.locator(`.msg .body:has-text("${q}")`).count(), 1, q);
+});
+
+await test('12 messages in a burst:the server takes 10 and says slow down, the rest go out a moment later, each once, in order', async () => {
   for (const p of [a, b]) await p.click('[data-action="open-channel"][data-id="general"]');
   // The account's whole allowance (10 at once, then one a second; per account, so a reconnect adds nothing): long refilled by now.
   const slowDowns = [];
@@ -1893,14 +2464,17 @@ await test('Settings › Voice › Mic volume: 100 % sends what the mic gives, 5
       return buf.reduce((s, x) => s + x * x, 0);
     };
     const windowMs = (size / ctx.sampleRate) * 1000;
+    // The meter (the gate's own level, every 20 ms), over the same seconds: from the start of the
+    // first window to the end of the last. (0.7 s later, a swell in one and not the other was 3 dB.)
+    const meter = [];
+    let heard = 0;
+    const reading = setInterval(() => meter.push(10 ** (yap.voice.localDb / 10)), 20);
     await new Promise((r) => setTimeout(r, windowMs));
     let micSum = 0;
     let sentSum = 0;
     let windows = 0;
-    // The meter (the gate's own level, every 20 ms), over the same seconds.
-    const meter = [];
-    const reading = setInterval(() => meter.push(10 ** (yap.voice.localDb / 10)), 20);
     for (const end = performance.now() + 4000; performance.now() < end; windows++) {
+      heard = meter.length;
       micSum += energy(mic);
       sentSum += energy(sent);
       await new Promise((r) => setTimeout(r, windowMs));
@@ -1908,7 +2482,7 @@ await test('Settings › Voice › Mic volume: 100 % sends what the mic gives, 5
     clearInterval(reading);
     ctx.close();
     const micPower = micSum / (windows * size);
-    return { sent: 10 * Math.log10(sentSum / micSum), meter: 10 * Math.log10(meter.reduce((s, p) => s + p, 0) / meter.length / micPower) };
+    return { sent: 10 * Math.log10(sentSum / micSum), meter: 10 * Math.log10(meter.slice(0, heard).reduce((s, p) => s + p, 0) / heard / micPower) };
   });
   const setVolume = (pct) => a.evaluate((v) => {
     const slider = document.querySelector('#settings-form [name=micVolume]');
@@ -3613,6 +4187,70 @@ await test('a picture waiting in the tray stays with its channel, like its capti
   assert.equal(await a.isHidden('#staged'), true);
 });
 
+await test('a picture whose upload fails after you moved on waits in its own channel with its caption; what it answers is settled when you press Send', async () => {
+  await a.evaluate((name) => yap.ui.send({ t: 'channel.create', name, kind: 'text' }), `side ${RUN}`);
+  const side = await a.waitForFunction((name) => [...yap.state.channels.values()].find((c) => c.name === name)?.id, `side ${RUN}`, { timeout: 5000 }).then((h) => h.jsonValue());
+  await a.click('[data-action="open-channel"][data-id="general"]');
+  await b.click('[data-action="open-channel"][data-id="general"]');
+  const png = await a.evaluate(() => {
+    const c = Object.assign(document.createElement('canvas'), { width: 44, height: 31 });
+    c.getContext('2d').fillRect(5, 5, 20, 20);
+    return c.toDataURL('image/png').split(',')[1];
+  });
+  const attach = async (caption) => {
+    await a.setInputFiles('#image-file', { name: 'slow.png', mimeType: 'image/png', buffer: Buffer.from(png, 'base64') });
+    await a.waitForSelector('#staged:not([hidden]) img');
+    await a.fill('#input', caption);
+  };
+  // A slow upload that breaks off while Ada is already writing in another channel.
+  let finish;
+  const slow = new Promise((resolve) => (finish = resolve));
+  await a.route(/\/api\/image\?/, async (route) => {
+    await slow;
+    await route.fulfill({ json: { ok: false, message: 'Storage hiccup.' } });
+  });
+  await attach(`slow boat ${RUN}`);
+  await a.click('.send-btn');
+  await a.click(`[data-action="open-channel"][data-id="${side}"]`);
+  await a.fill('#input', `something else ${RUN}`);
+  finish();
+  await a.waitForSelector('#toast:not([hidden]):has-text("Couldn\'t send that picture")', { timeout: 5000 });
+  await a.unroute(/\/api\/image\?/);
+  assert.equal(await a.inputValue('#input'), `something else ${RUN}`, 'what she was writing is left alone');
+  assert.equal(await a.isHidden('#staged'), true);
+  await a.fill('#input', '');
+  await a.click('[data-action="open-channel"][data-id="general"]');
+  await a.waitForSelector('#staged:not([hidden]) img', { timeout: 5000 }); // the picture is back in general…
+  assert.equal(await a.inputValue('#input'), `slow boat ${RUN}`, '…with its caption');
+  await a.click('[data-action="unstage"]');
+  await a.fill('#input', '');
+  // A picture that answers nothing, and a reply she starts while it's still uploading: the reply is the next message's.
+  const question = `which boat ${RUN}?`;
+  await b.fill('#input', question);
+  await b.press('#input', 'Enter');
+  const row = a.locator('.msg', { has: a.locator(`.body:text-is("${question}")`) });
+  await row.waitFor({ timeout: 5000 });
+  let go;
+  const held = new Promise((resolve) => (go = resolve));
+  await a.route(/\/api\/image\?/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await attach(`just a boat ${RUN}`);
+  await a.click('.send-btn');
+  await row.hover();
+  await row.locator('[data-action="reply-message"]').click();
+  await a.waitForSelector('#reply-bar:not([hidden])');
+  go();
+  await b.waitForSelector(`.msg:has(.msg-image[width="44"]) .body:has-text("just a boat ${RUN}")`, { timeout: 8000 });
+  await a.unroute(/\/api\/image\?/);
+  const picture = await b.evaluate((t) => yap.state.history.get('general').messages.find((m) => m.body === t), `just a boat ${RUN}`);
+  assert.equal(picture.reply ?? null, null, 'the picture answers nothing');
+  assert.equal(await a.isVisible('#reply-bar'), true, 'and the reply is still waiting for its words');
+  await a.click('[data-action="cancel-reply"]');
+  await a.evaluate((id) => yap.ui.send({ t: 'channel.archive', channelId: id }), side);
+});
+
 await test('pictures & GIFs shelf: every picture in the channel, newest first; click to jump', async () => {
   await b.click('[data-action="shelf"]');
   await b.waitForSelector('#shelf-grid .shelf-item', { timeout: 5000 });
@@ -4246,6 +4884,510 @@ await test('call report after the call: Settings › Voice › Copy last call re
   assert.match(text, /^ {2}Codec: red\+opus out, red\+opus in$/m);
   assert.equal(await b.evaluate(() => JSON.parse(localStorage.getItem('yap.callReport')).text), text, 'kept in localStorage');
   await b.click('#settings-form .settings-actions .btn');
+});
+
+// ── The microphone closes when the call is over ───────────────────────────
+
+/** Ben and `page` in Lounge, hearing each other. Returns the page's session id. */
+const callWithBen = async (page) => {
+  if (!(await b.evaluate(() => yap.state.voiceChannel))) await b.click('[data-action="join-voice"][data-id="lounge"]');
+  await b.waitForFunction(() => yap.state.voiceChannel === 'lounge', null, { timeout: 10000 });
+  await page.click('[data-action="join-voice"][data-id="lounge"]');
+  await page.waitForFunction(() => yap.state.voiceChannel === 'lounge' && yap.voice.rawStream, null, { timeout: 15000 });
+  const sid = await page.evaluate(() => yap.state.sid);
+  await b.waitForFunction((s) => yap.voice.peers.get(s)?.pc.connectionState === 'connected', sid, { timeout: 15000 });
+  return sid;
+};
+/** Every microphone this page opens from now on, in `__mics` (and the one that's open now). */
+const watchMics = (page) => page.evaluate(() => {
+  if (globalThis.__mics) return;
+  globalThis.__mics = yap.voice.rawStream?.getAudioTracks() ?? [];
+  const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia = async (want) => {
+    const stream = await real(want);
+    globalThis.__mics.push(...stream.getAudioTracks());
+    return stream;
+  };
+});
+const liveMics = (page) => page.evaluate(() => globalThis.__mics.filter((t) => t.readyState === 'live').length);
+
+for (const how of ['banned', 'signed out', 'banned while reconnecting']) {
+  await test(`${how} in a call: out of it at once, the mic closes, and nobody hears them any more`, async () => {
+    const banned = how !== 'signed out';
+    const gone = await user(banned ? `Troll ${RUN} ${how.length}` : 'Ada', '#8d8d8d');
+    try {
+      const sid = await callWithBen(gone);
+      await watchMics(gone);
+      assert.equal(await liveMics(gone), 1);
+      if (how === 'banned while reconnecting') {
+        // Their connection to Yap is gone and the call is being kept for them; then they're banned.
+        await gone.evaluate(() => {
+          globalThis.__socket = WebSocket;
+          globalThis.WebSocket = class { constructor() { this.readyState = 0; } close() {} };
+          Object.assign(globalThis.WebSocket, { OPEN: 1, CONNECTING: 0 });
+          yap.ui.dropSocket();
+        });
+        await b.waitForFunction((s) => yap.state.ghosts.has(s), sid, { timeout: 5000 });
+      }
+      if (banned) await a.evaluate((uid) => yap.ui.send({ t: 'member.ban', uid }), await gone.evaluate(() => yap.settings.uid));
+      else {
+        const id = await gone.evaluate(() => new Promise((resolve) => {
+          const look = setInterval(() => {
+            const row = yap.state.devices?.find((d) => d.current);
+            if (row) resolve((clearInterval(look), row.id));
+          }, 50);
+          yap.ui.send({ t: 'account.devices' });
+        }));
+        await a.evaluate((x) => yap.ui.send({ t: 'account.revoke', id: x }), id);
+      }
+      await until(async () => !(await b.evaluate((s) => yap.voice.peers.has(s), sid)), 2000, `${how}: Ben to stop hearing them`);
+      assert.equal(await b.evaluate((s) => yap.state.ghosts.has(s), sid), false, `${how}: nobody keeps their place in the call`);
+      if (how === 'banned while reconnecting') await gone.evaluate(() => (globalThis.WebSocket = globalThis.__socket) && yap.ui.dropSocket());
+      await until(async () => (await liveMics(gone)) === 0, how === 'banned while reconnecting' ? 20000 : 2000, `${how}: the mic to close`);
+      assert.deepEqual(await gone.evaluate(() => [yap.voice.peers.size, yap.state.voiceWanted]), [0, null], `${how}: out of the call`);
+      await gone.waitForSelector(banned ? '#gate:not([hidden])' : '#welcome-dialog[open]', { timeout: 10000 });
+      await gone.waitForTimeout(1000);
+      assert.equal(await liveMics(gone), 0, `${how}: and it stays closed`);
+    } finally {
+      await gone.context().close();
+      await b.click('[data-action="leave-voice"]').catch(() => {});
+    }
+  });
+}
+
+await test('Leave right after Join: the mic never opens behind you; Join, Leave, Join opens it once', async () => {
+  const c = await user('Quinn', '#2f7f7f');
+  try {
+    await watchMics(c);
+    let slow = true;
+    await c.context().route('**/api/ice*', async (route) => {
+      if (slow) await new Promise((r) => setTimeout(r, 800)); // a slow connection
+      await route.continue();
+    });
+    const join = () => c.click('[data-action="join-voice"][data-id="lounge"]');
+    const leave = () => c.click('[data-action="leave-voice"]');
+    // Left while the page was still asking the server how to connect.
+    const answered = c.waitForResponse('**/api/ice*', { timeout: 10000 });
+    await join();
+    await leave();
+    await answered;
+    await c.waitForTimeout(3000);
+    assert.deepEqual([await c.evaluate(() => yap.state.voiceWanted), await liveMics(c)], [null, 0], 'out of the call, and no microphone open');
+    // Left while the browser was opening the mic (it can take a second).
+    slow = false;
+    await c.evaluate(() => {
+      const quick = navigator.mediaDevices.getUserMedia;
+      navigator.mediaDevices.getUserMedia = async (want) => {
+        globalThis.__opening = true;
+        await new Promise((r) => setTimeout(r, 800));
+        navigator.mediaDevices.getUserMedia = quick;
+        return quick(want);
+      };
+    });
+    await join();
+    await c.waitForFunction(() => globalThis.__opening, null, { timeout: 10000 });
+    await leave();
+    await c.waitForTimeout(3000);
+    assert.deepEqual([await c.evaluate(() => yap.state.voiceWanted), await liveMics(c)], [null, 0], 'nor when the browser was slow to open it');
+    // Changed your mind twice: in the call, with one mic.
+    slow = true;
+    await join();
+    await leave();
+    await join();
+    await c.waitForFunction(() => yap.state.voiceChannel === 'lounge' && yap.voice.micOk, null, { timeout: 15000 });
+    await c.waitForTimeout(1500);
+    assert.deepEqual([await c.evaluate(() => yap.state.voiceChannel), await liveMics(c)], ['lounge', 1], 'joined again: one mic, open');
+    await leave();
+    assert.equal(await liveMics(c), 0, 'and closed on leaving');
+  } finally {
+    await c.context().close();
+  }
+});
+
+/** The clock on the wall moves on by `ms` with nothing running meanwhile: what a page sees when its computer wakes up. */
+const sleepFor = (page, ms) => page.evaluate((by) => {
+  globalThis.__now ??= Date.now;
+  globalThis.__skew = (globalThis.__skew ?? 0) + by;
+  Date.now = () => globalThis.__now.call(Date) + globalThis.__skew;
+}, ms);
+/** No connection to be had: the socket drops, and new ones never open. */
+const cutOff = (page) => page.evaluate(() => {
+  globalThis.__socket = WebSocket;
+  globalThis.WebSocket = class { constructor() { this.readyState = 0; } close() {} };
+  Object.assign(globalThis.WebSocket, { OPEN: 1, CONNECTING: 0 });
+  yap.ui.dropSocket();
+});
+const backOnline = async (page) => {
+  await page.evaluate(() => {
+    globalThis.WebSocket = globalThis.__socket;
+    yap.ui.dropSocket();
+  });
+  await page.waitForFunction(() => yap.state.status === 'online', null, { timeout: 25000 });
+};
+const MIN = 60_000;
+/** Out of the call with the mic closed, and "You were in Lounge." [Rejoin]. */
+const outWithRejoin = async (page, what) => {
+  await page.waitForSelector('#rejoin-bar:visible', { timeout: 5000 });
+  assert.equal((await page.textContent('#rejoin-bar span')).trim(), 'You were in Lounge.', what);
+  await page.waitForTimeout(1500); // (long enough to have gone back in by itself)
+  assert.deepEqual([await page.evaluate(() => [yap.state.voiceWanted, yap.state.voiceChannel, yap.voice.peers.size]), await liveMics(page)], [[null, null, 0], 0], `${what}: out of the call, mic closed`);
+};
+
+await test('asleep for 5 minutes or more in a call: out of it, the mic closes, and Rejoin is offered for as long as it takes; under 5 minutes the call goes on', async () => {
+  const c = await user('Quinn', '#2f7f7f');
+  try {
+    // The connection outlived the sleep (nothing told either side): the page has to notice by the clock.
+    const sid = await callWithBen(c);
+    await watchMics(c);
+    await sleepFor(c, 4.5 * MIN);
+    await c.waitForTimeout(7000);
+    assert.deepEqual([await c.evaluate(() => yap.state.voiceChannel), await liveMics(c)], ['lounge', 1], '4 and a half minutes: still in the call');
+    assert.ok(await b.evaluate((s) => yap.voice.peers.has(s), sid));
+    await sleepFor(c, 5 * MIN);
+    await until(async () => (await liveMics(c)) === 0, 2000, 'the mic to close');
+    await until(async () => !(await b.evaluate((s) => yap.voice.peers.has(s) || yap.state.ghosts.has(s), sid)), 2000, 'Ben to see them leave');
+    await outWithRejoin(c, 'asleep, connection still up');
+    await c.click('#rejoin-bar [data-action="rejoin-voice"]');
+    await callWithBen(c); // (already joining: this waits for it)
+    assert.equal(await liveMics(c), 1, 'Rejoin: back in, mic open');
+    assert.equal(await c.isHidden('#rejoin-bar'), true);
+
+    // The usual sleep: the connection died meanwhile, and the page only finds out after waking.
+    await goSilent(c);
+    await sleepFor(c, 3 * 60 * MIN);
+    await until(async () => (await liveMics(c)) === 0, 2000, 'the mic to close before Yap is even back');
+    await wakeUp(c);
+    await outWithRejoin(c, 'asleep for hours');
+    await sleepFor(c, 60 * MIN);
+    await c.evaluate(() => yap.ui.dropSocket()); // (draws everything again once it's back)
+    await c.waitForFunction(() => yap.state.status === 'online', null, { timeout: 15000 });
+    await outWithRejoin(c, 'an hour later, still nobody at the computer');
+    // The browser threw the tab away meanwhile (memory saver, a crash: no pagehide), and it's opened again an hour later.
+    await c.evaluate((hour) => addEventListener('pagehide', () => {
+      const note = JSON.parse(sessionStorage.getItem('yap.call'));
+      sessionStorage.setItem('yap.call', JSON.stringify({ ...note, at: globalThis.__now.call(Date) - hour }));
+    }), 60 * MIN);
+    await c.reload();
+    await settle(c, 'Quinn');
+    await c.waitForSelector('#rejoin-bar:visible', { timeout: 10000 });
+    await c.click('#rejoin-bar [data-action="rejoin-dismiss"]');
+    await c.reload();
+    await settle(c, 'Quinn');
+    await c.waitForTimeout(1000);
+    assert.equal(await c.isHidden('#rejoin-bar'), true, 'dismissed: gone for good');
+
+    // A short sleep with a dead connection: back in by itself, as always.
+    await callWithBen(c);
+    await c.evaluate(() => (globalThis.__mics = null));
+    await watchMics(c);
+    await goSilent(c);
+    await sleepFor(c, 4 * MIN);
+    await wakeUp(c);
+    await c.waitForFunction(() => yap.state.voiceChannel === 'lounge', null, { timeout: 10000 });
+    assert.equal(await liveMics(c), 1, 'under 5 minutes: back in the call, mic open');
+    assert.equal(await c.isHidden('#rejoin-bar'), true);
+  } finally {
+    await c.context().close();
+  }
+});
+
+await test('no connection for 5 minutes or more in a call: the mic closes by then, and Rejoin is offered once Yap is back; under 5 minutes it goes back in by itself', async () => {
+  const c = await user('Quinn', '#2f7f7f');
+  try {
+    await callWithBen(c);
+    await watchMics(c);
+    await cutOff(c);
+    await sleepFor(c, 4.5 * MIN);
+    await c.waitForTimeout(6000);
+    assert.deepEqual([await c.evaluate(() => yap.state.voiceWanted), await liveMics(c)], ['lounge', 1], 'not 5 minutes yet: still waiting to go back in');
+    await backOnline(c);
+    await callWithBen(c);
+    assert.equal(await liveMics(c), 1, 'back in by itself');
+
+    await cutOff(c);
+    await sleepFor(c, 5 * MIN);
+    await until(async () => (await liveMics(c)) === 0, 8000, 'the mic to close, with no connection yet');
+    assert.equal(await c.isHidden('#rejoin-bar'), true, "Rejoin can't work yet");
+    await sleepFor(c, 40 * MIN);
+    await backOnline(c);
+    await outWithRejoin(c, 'back after 45 minutes');
+    await c.click('#rejoin-bar [data-action="rejoin-voice"]');
+    await callWithBen(c);
+    assert.equal(await liveMics(c), 1);
+    await c.click('[data-action="leave-voice"]');
+    assert.equal(await c.isHidden('#rejoin-bar'), true, 'left on purpose: nothing to rejoin');
+  } finally {
+    await c.context().close();
+    await b.click('[data-action="leave-voice"]').catch(() => {});
+  }
+});
+
+await test('asleep in a call with an update waiting: no restart until Yap answers again (a page can\'t load without a connection); then it restarts, and Rejoin is still there', async () => {
+  const c = await user('Quinn', '#2f7f7f');
+  const oldBuild = '**/js/build.js*';
+  try {
+    // A page from before the deploy: `ready` tells it about the newer one.
+    await c.context().route(oldBuild, async (route) => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, body: (await res.text()).replace(/"app":"\w+"/, '"app":"000000000000"') });
+    });
+    await c.reload();
+    await settle(c, 'Quinn');
+    await callWithBen(c);
+    await watchMics(c);
+    assert.equal(await c.evaluate(() => yap.state.updateReady), true, 'the update waits for the call to end');
+    await c.context().unroute(oldBuild);
+    // The laptop wakes up hours later: the connection is dead (nothing said so yet) and there's no Wi-Fi.
+    await goSilent(c);
+    const noWifi = (route) => (route.request().isNavigationRequest() ? route.abort('internetdisconnected') : route.continue());
+    await c.context().route(`${BASE}/**`, noWifi);
+    await c.evaluate(() => (globalThis.__before = true));
+    await sleepFor(c, 60 * MIN);
+    await until(async () => (await liveMics(c)) === 0, 2000, 'the mic to close');
+    await c.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); // (and it looks for a quiet moment again)
+    await c.waitForTimeout(2000);
+    assert.deepEqual([c.url().startsWith(BASE), await c.evaluate(() => globalThis.__before)], [true, true], 'still the same page');
+    // Back online: Yap answers, and the update goes in.
+    await c.context().unroute(`${BASE}/**`, noWifi);
+    await c.evaluate(() => {
+      WebSocket.prototype.send = globalThis.__send;
+      yap.ui.dropSocket();
+    });
+    await c.waitForFunction(() => !globalThis.__before && globalThis.yap?.state.status === 'online', null, { timeout: 20000 });
+    assert.equal(await c.evaluate(() => yap.state.updateReady ?? false), false, 'the new version');
+    await c.waitForSelector('#rejoin-bar:visible', { timeout: 5000 });
+    assert.equal(await c.evaluate(() => yap.state.voiceWanted), null, 'not back in the call by itself');
+  } finally {
+    await c.context().close();
+    await b.click('[data-action="leave-voice"]').catch(() => {});
+  }
+});
+
+/** What Ben gets from `sid` right now: is there any sound in it? */
+const benHears = (sid) => b.evaluate(async (s) => {
+  let level = 0;
+  (await yap.voice.peers.get(s).pc.getStats()).forEach((r) => {
+    if (r.type === 'inbound-rtp' && r.kind === 'audio') level = r.audioLevel ?? 0;
+  });
+  return level > 0.001;
+}, sid);
+/** Push-to-talk on ` (as if picked in Settings). */
+const usePtt = (page, pttKey = 'Backquote') => page.evaluate((key) => {
+  Object.assign(yap.settings, { mode: 'ptt', pttKey: key });
+  yap.voice.applySettings();
+  document.activeElement?.blur();
+}, pttKey);
+
+await test('push-to-talk kept on with a double-tap ends with the call: the next one starts closed; a dropped connection keeps it', async () => {
+  const c = await user('Quinn', '#2f7f7f');
+  const doubleTap = async () => {
+    await c.evaluate(() => document.activeElement?.blur());
+    await c.keyboard.press('Backquote');
+    await c.waitForTimeout(100);
+    await c.keyboard.press('Backquote');
+    await c.waitForSelector('#user-panel .me-bubble:text-is("Live — tap to stop")', { timeout: 2000 });
+  };
+  const closed = async (sid, what) => {
+    assert.deepEqual(await c.evaluate(() => [yap.voice.pttLatched, yap.voice.pttDown]), [false, false], what);
+    assert.equal(await c.locator('#user-panel .me-bubble').count(), 0, `${what}: nothing says Live`);
+    await c.waitForTimeout(1200);
+    assert.equal(await benHears(sid), false, `${what}: Ben hears nothing`);
+  };
+  try {
+    await usePtt(c);
+    let sid = await callWithBen(c);
+    await doubleTap();
+    await until(() => benHears(sid), 5000, 'Ben to hear them, live');
+    // A dropped connection is the same call: still live.
+    await c.evaluate(() => yap.ui.dropSocket());
+    await c.waitForFunction((s) => yap.state.sid && yap.state.sid !== s && yap.state.voiceChannel === 'lounge', sid, { timeout: 15000 });
+    assert.equal(await c.evaluate(() => yap.voice.pttLatched), true, 'the same call after a reconnect');
+    await c.click('[data-action="leave-voice"]');
+    sid = await callWithBen(c);
+    await closed(sid, 'left, and joined again');
+    // Moving to another voice channel is leaving this one.
+    await doubleTap();
+    await c.click('[data-action="join-voice"][data-id="gaming"]');
+    await c.waitForFunction(() => yap.state.voiceChannel === 'gaming', null, { timeout: 10000 });
+    assert.equal(await c.evaluate(() => yap.voice.pttLatched), false, 'moved to another channel');
+    await c.click('[data-action="leave-voice"]');
+    // Tapped twice with no call on: that isn't a call to stay live in.
+    await doubleTap();
+    sid = await callWithBen(c);
+    await closed(sid, 'double-tapped before joining');
+    // It still works, in this call.
+    await doubleTap();
+    await until(() => benHears(sid), 5000, 'Ben to hear them again');
+    // Taken out by the clock (asleep): the same as leaving.
+    await sleepFor(c, 6 * MIN);
+    await c.waitForFunction(() => !yap.state.voiceWanted, null, { timeout: 7000 });
+    assert.equal(await c.evaluate(() => yap.voice.pttLatched), false, 'away too long');
+  } finally {
+    await c.context().close();
+    await b.click('[data-action="leave-voice"]').catch(() => {});
+  }
+});
+
+await test('push-to-talk and ⌘: a key let go while ⌘ is down (macOS never says so) doesn\'t stay open; one still held opens again; ⌘ and Shift work as the key', async () => {
+  const c = await user('Rowan', '#7f2f5f');
+  // The events a Mac sends, without the ones it doesn't (Playwright's own keyboard sends every keyup).
+  const key = (type, code, { meta = false, shift = false, ctrl = false, alt = false, altGraph = false, repeat = false } = {}) => c.evaluate((e) => {
+    const names = { MetaLeft: 'Meta', MetaRight: 'Meta', ShiftLeft: 'Shift', ShiftRight: 'Shift', ControlLeft: 'Control', AltLeft: 'Alt', AltRight: e.altGraph ? 'AltGraph' : 'Alt', Backquote: '`', KeyC: 'c' };
+    document.body.dispatchEvent(new KeyboardEvent(e.type, { code: e.code, key: names[e.code], metaKey: e.meta, shiftKey: e.shift, ctrlKey: e.ctrl, altKey: e.alt, modifierAltGraph: e.altGraph, repeat: e.repeat, bubbles: true, cancelable: true }));
+  }, { type, code, meta, shift, ctrl, alt, altGraph, repeat });
+  const down = (code, how) => key('keydown', code, how);
+  const up = (code, how) => key('keyup', code, how);
+  const open = async (want, what) => assert.equal(await c.evaluate(() => yap.voice.pttDown), want, what);
+  const latched = () => c.evaluate(() => yap.voice.pttLatched);
+  /** Long enough after the last press that the next one is no double-tap. */
+  const apart = () => c.waitForTimeout(450);
+  try {
+    await usePtt(c);
+    const sid = await callWithBen(c);
+
+    // The key held, ⌘ goes down, the key is let go (no keyup), ⌘ goes up.
+    await down('Backquote');
+    await open(true, 'held');
+    await until(() => benHears(sid), 5000, 'Ben to hear them, talking');
+    await down('MetaLeft', { meta: true });
+    await up('MetaLeft');
+    await open(false, 'the key was let go while ⌘ was down');
+    await c.waitForTimeout(1200);
+    assert.equal(await benHears(sid), false, 'Ben hears nothing any more');
+
+    // Still held after ⌘ (the key repeats, without ⌘): open again, and that's no double-tap.
+    await down('Backquote');
+    await down('MetaLeft', { meta: true });
+    await down('Backquote', { meta: true, repeat: true });
+    await open(false, 'closed while ⌘ is down');
+    await up('MetaLeft');
+    await down('Backquote', { repeat: true });
+    await open(true, 'still held: open again');
+    assert.equal(await latched(), false, 'going on is not a second press');
+    await up('Backquote');
+    await open(false, 'let go');
+
+    // ⌘ first, then the key: its keyup would never come.
+    await apart();
+    await down('MetaLeft', { meta: true });
+    await down('Backquote', { meta: true });
+    await open(false, 'pressed while ⌘ was down');
+    await up('MetaLeft');
+    await open(false, 'and after it');
+
+    // ⌘ went down somewhere this page didn't see: the next key says so.
+    await apart();
+    await down('Backquote');
+    await down('KeyC', { meta: true });
+    await open(false, 'another key, with ⌘');
+
+    // Another window took the keyboard.
+    await apart();
+    await down('Backquote');
+    await c.evaluate(() => dispatchEvent(new Event('blur')));
+    await open(false, 'the window lost focus');
+    await down('Backquote', { repeat: true });
+    await open(false, 'a repeat alone opens nothing after that');
+
+    // Without ⌘ nothing cuts you off.
+    await apart();
+    await down('Backquote');
+    await down('KeyC');
+    await up('KeyC');
+    await down('ShiftLeft', { shift: true });
+    await up('ShiftLeft');
+    await down('Backquote', { repeat: true });
+    await open(true, 'other keys while talking');
+    await up('Backquote');
+    await open(false, 'let go');
+
+    // Live by double-tap: ⌘ shortcuts don't end that (no key is held), the key does, with ⌘ too.
+    await apart();
+    for (let i = 0; i < 2; i++) {
+      await down('Backquote');
+      await up('Backquote');
+    }
+    await down('MetaLeft', { meta: true });
+    await down('KeyC', { meta: true });
+    await up('MetaLeft');
+    assert.equal(await latched(), true, 'still live after ⌘C');
+    await down('Backquote', { meta: true });
+    assert.equal(await latched(), false, 'the next press ends it');
+    await open(false, 'and holds nothing open');
+
+    // Shift as the key: the event itself says whether it's still down.
+    await usePtt(c, 'ShiftLeft');
+    await apart();
+    await down('ShiftLeft', { shift: true });
+    await down('MetaLeft', { meta: true, shift: true });
+    await open(true, '⌘ while Shift is held');
+    await up('MetaLeft', { shift: true });
+    await open(true, 'and after it');
+    await down('MetaLeft', { meta: true });
+    await open(false, 'Shift is up');
+    await up('MetaLeft');
+
+    // ⌘ as the key: open while it's held, ⌘C and all.
+    for (const [mine, other] of [['MetaLeft', 'MetaRight'], ['MetaRight', 'MetaLeft']]) {
+      await usePtt(c, mine);
+      await apart();
+      await down(mine, { meta: true });
+      await down('KeyC', { meta: true });
+      await open(true, `${mine} held, with another key`);
+      await up(mine);
+      await open(false, `${mine} let go`);
+      // Both held, and only the other one's keyup came, with no ⌘ down any more.
+      await apart();
+      await down(mine, { meta: true });
+      await down(other, { meta: true });
+      await up(other);
+      await open(false, `no ⌘ is down (${mine})`);
+    }
+
+    // A modifier as the key, and its keyup got lost: the next key says it's up.
+    const modifiers = [['MetaLeft', { meta: true }], ['ShiftLeft', { shift: true }], ['ControlLeft', { ctrl: true }], ['AltLeft', { alt: true }], ['AltRight', { altGraph: true }]];
+    for (const [mine, held] of modifiers) {
+      await usePtt(c, mine);
+      await apart();
+      await down(mine, held);
+      await down('KeyC', held);
+      await up('KeyC', held);
+      await open(true, `${mine} held, with another key`);
+      await down('KeyC');
+      await open(false, `${mine} is up, says the next key`);
+      await up('KeyC');
+      // It was down after all (it repeats, as Windows and Linux do): open again.
+      await down(mine, { ...held, repeat: true });
+      await open(true, `${mine} repeats: still held`);
+      await up(mine);
+      await open(false, `${mine} let go`);
+    }
+    // While AltGr is down, Windows says Control and Alt are up. They may not be.
+    await usePtt(c, 'ControlLeft');
+    await apart();
+    await down('ControlLeft', { ctrl: true });
+    await down('KeyC', { altGraph: true });
+    await open(true, 'Control held, typing with AltGr');
+    await up('ControlLeft');
+    // The other Shift let go says nothing about this one.
+    await usePtt(c, 'ShiftLeft');
+    await apart();
+    await down('ShiftLeft', { shift: true });
+    await down('ShiftRight', { shift: true });
+    await up('ShiftRight');
+    await open(true, 'the other Shift let go');
+    await up('ShiftLeft');
+    // A keyboard set up so that this key isn't that modifier: its events never said it was.
+    await apart();
+    await down('ShiftLeft');
+    await down('KeyC');
+    await open(true, 'a key that only has the place of Shift');
+    await up('ShiftLeft');
+    await open(false, 'let go');
+  } finally {
+    await c.context().close();
+    await b.click('[data-action="leave-voice"]').catch(() => {});
+  }
 });
 
 // Phone-sized screenshots.

@@ -159,6 +159,8 @@ with no password gets a temporary one through `member.resetPin`.
   createdAt, lastSeen, scope, current? }] }`; `account.revoke { id }` signs one
   other device out (its sockets close with 4001); `account.signoutOthers` signs
   out every other device, OBS links included. Both reply with `devices`.
+  A device that signed in to an account merged into yours is one of yours:
+  listed, and signed out like the rest (since 2026-12-24).
   `client` is what the device said in `hello` (`obs` for an OBS link);
   `label` is made by the server from `hello.client` and the User-Agent
   ("Yap for iPad", "Chrome on Windows"); if a device later connects with a
@@ -168,7 +170,15 @@ with no password gets a temporary one through `member.resetPin`.
 - **Sign-in alerts:** a name+password sign-in on a new device sends `signin.alert
   { device }` to your other devices (and a push). Clients offer "Sign out
   everywhere else".
-- `account.signout` revokes this device's token and closes the socket.
+- `account.signout` revokes this device's token and closes every socket using
+  it (4001): a browser's other tabs share the token (since 2026-12-24; before,
+  they stayed in until they reconnected).
+- **A signed-out device gets no more browser pushes**, however it was signed out
+  (since 2026-12-24): the server keeps which device each `push.subscribe` came
+  from. One from before then says so when that browser next opens Yap; until
+  then, `account.signoutOthers`, a new password and a reset take it out (so does
+  `account.revoke` of a browser), and a browser that's still signed in sends its
+  own again when it connects. The web also unsubscribes the browser first.
 - Owner/mod: `member.resetPin { uid }` → `pin.reset { uid, pin }`: `pin` is a
   temporary **password** to hand over (three short words and two digits, like
   `maple-river-stone-42`); signing in with it brings up the prompt above. A
@@ -225,7 +235,7 @@ with no password gets a temporary one through `member.resetPin`.
 | `account.pin` / `account.signout` | `pin, current?` / — | See *Identity*. |
 | `member.resetPin` | `uid` | Owner/mod: a temporary password comes back as `pin.reset`. |
 | `history` | `channelId, before?, beforeId?, limit?` | Newest page when `before` is omitted; older pages pass the oldest message's `ts` and `id`. `limit` ≤ 100 (default 50). A page also stops at ~512 KB of text, so it can hold fewer (`hasMore` stays true). |
-| `send` | `channelId, body, nonce?, gif?, image?, replyTo?` | Text channels only. ≤ 40,000 chars (encrypted Personal-space notes: ≤ 240,000); `replyTo` = a message id in the same channel (in your Personal space: any message you can read, which is *Save to Personal*) — see *Replies*; trailing whitespace trimmed. `body` may be empty when `gif` or `image` is set. `image` = `{id, width, height}` from `POST /api/image` (*HTTP* › Uploads: every upload needs your `sid` and `uploadToken`). `nonce` is echoed back to you only, so you can swap your optimistic copy; make it unique to the message (a random id). The same send again within a day (same nonce, channel and text: a send repeated after a reconnect) is answered with the message it already made: your echo with that nonce, nothing stored or sent to anyone else (`no_message` if it was deleted meanwhile). |
+| `send` | `channelId, body, nonce?, gif?, image?, replyTo?` | Text channels only. ≤ 40,000 chars (encrypted Personal-space notes: ≤ 240,000); `replyTo` = a message id in the same channel (in your Personal space: any message you can read, which is *Save to Personal*) — see *Replies*; trailing whitespace trimmed. `body` may be empty when `gif` or `image` is set. `image` = `{id, width, height}` from `POST /api/image` (*HTTP* › Uploads: every upload needs your `sid` and `uploadToken`). `nonce` is echoed back to you only, so you can swap your optimistic copy; make it unique to the message (a random id). The same send again within a day (same nonce, channel and text: a send repeated after a reconnect) is answered with the message it already made (as it reads now, if you edited it on another device meanwhile): your echo with that nonce, nothing stored or sent to anyone else (`no_message` if it was deleted meanwhile). |
 | `delete` | `id, blobs?` | Own messages (owner/mods: anyone's). **Erased, not hidden:** its text, GIF, picture, reactions and earlier versions are wiped from the server; only an empty row stays so the id is never reused. `blobs` (your own Personal space only, ≤ 10): ids of the note's encrypted pictures to erase too. |
 | `invite.create` | `label` | Make a personal invite link → `invite.created` (the key is shown once; only its hash is stored). |
 | `invite.list` | | → `invites` (yours; everyone's for owner/mods). |
@@ -235,11 +245,11 @@ with no password gets a temporary one through `member.resetPin`.
 | `link.remove` | `id` | Any member. → `links`. |
 | `channel.bitrate` | `channelId, bitrate \| null` | Voice quality for everyone in that channel (32k–510k from a fixed list); null = each person's own setting. → `channel`. |
 | `modlog` | | → `modlog` (last 200: who did what to whom; never message text). |
-| `push.subscribe` / `push.unsubscribe` | `endpoint, keys {p256dh, auth}` / `endpoint` | Browser pushes (Web Push, `/sw.js`). The server encrypts per RFC 8291 and signs with VAPID (`VAPID_PRIVATE_JWK` secret; public key in `/api/config` as `push.publicKey`). Pushes follow your push mode (subscribing a new browser with it off turns on pings & mentions; sending the same subscription again leaves the mode alone) and go to ntfy and every browser you subscribed; 404/410 from a push service forgets that browser. A browser push's payload is JSON `{title, body, tag, channelId?, messageId?}`: the ids are there when it's about a message (an @mention, a reply, `all` mode), and tapping it opens that message (`/sw.js` asks an open tab to jump, or opens `/#channel=<id>&message=<id>`). For those pushes, ntfy's click link is that same address. |
+| `push.subscribe` / `push.unsubscribe` | `endpoint, keys {p256dh, auth}, on?` / `endpoint` | Browser pushes (Web Push, `/sw.js`). The server encrypts per RFC 8291 and signs with VAPID (`VAPID_PRIVATE_JWK` secret; public key in `/api/config` as `push.publicKey`). Pushes follow your push mode (with it off, `on: true` turns on pings & mentions: send it when someone just switched browser pushes on; without it, as on every reconnect, the mode is left alone, also when the server had dropped that browser) and go to ntfy and every browser you subscribed; 404/410 from a push service forgets that browser, and so does signing the device out (*Identity*). A browser push's payload is JSON `{title, body, tag, channelId?, messageId?}`: the ids are there when it's about a message (an @mention, a reply, `all` mode), and tapping it opens that message (`/sw.js` asks an open tab to jump, or opens `/#channel=<id>&message=<id>`). For those pushes, ntfy's click link is that same address. |
 | `device.handoff` | | A one-time sign-in pass (5 min; 15 before 2026-10-24) → `device.handoff {token}`. Hello with it as `token`: it's spent and `ready` carries a new lasting token for that device. Used by Add to Home Screen (`/#key=&handoff=&name=`), since home-screen apps don't share Safari's storage, and by the native apps whenever they open the web app (Draw, Space, Watch…: `/#key=&place=&handoff=&name=`; in-app pages add `&embed=1`, which hides the web's own sidebar and header for that tab). A pass that arrives while the browser still has a token is kept and used if that token turns out to be signed out. The web app asks **"Signed in as <name>. Is that you?"** (from `ready`, never the link's `name`) when a link opened in a plain browser tab signs it in to an account it wasn't on: anyone can post a link with their own pass, and what you then wrote would go to their account. "Not me" signs out again. Home Screen apps and `&embed=1` pages don't ask. Limited to 5 at once, then one per 20 s; a refusal comes back as `error {re: 'device.handoff'}`. |
 | `obs.create` / `obs.revoke` | | A listen-only device token for an OBS Browser Source (`/obs#listen=[&only=Name \| &others=1][&overlay=0]`: it follows its account to whichever voice channel it's in (since 2026-11-21; an older link's `&channel=` is ignored); everyone in the call, the link's own account too, from whichever device it's on; just one person; or everyone but its own account. No invite key since 2026-10-24: the token alone opens a socket, *Resetting the main link*, and `/api/ice`; older links carry `key=`, which still works) → `obs.created {token}` / turn all of yours off → `obs.revoked {count}` (their sockets close). A listen-only session may only send `hello`, `voice.join/leave/state` (always muted) and `signal`; it carries `client: "obs"` (apps don't list it in the channel or chime for it) and never gets the main key. Since 2026-11-09 it is only ever sent `ready`, `user`, `session.join`/`session.leave`, `voice`, `signal` and `error` (no chat, typing, pings or settings), and its `ready` has `notify` off with no topic and empty `emojis`, `links`, `sounds` and `hangs`. |
 | `stats` | | Owner/mods: → `stats {chatBytes, mediaBytes, limitBytes}`. |
-| `edit` | `id, body` | Your own messages only (mods can delete but not edit). Earlier versions are kept in `message_edits` until the message is deleted. Empty body → `empty` unless the message has a GIF or a picture. |
+| `edit` | `id, body, was?` | Your own messages only (mods can delete but not edit). Earlier versions are kept in `message_edits` until the message is deleted. Empty body → `empty` unless the message has a GIF or a picture. `was` = the `editedAt` of the text it replaces, from when the person started editing (0: never edited), so an edit that got no answer before the socket went can be sent again after `ready`: it's always answered, with `edited` (just to you, if it had arrived after all) or an `error` with its `id`; a message edited or sealed since is left alone (`edited`), a deleted one stays deleted (`no_message`). Keep one edit per message on its way at a time. Without `was`, the last edit to arrive wins, and one that changes nothing gets no answer. |
 | `typing` | `channelId` | Send at most every ~3.5 s while the user types. Display for ~6 s. |
 | `profile` | `name?, color?` | |
 | `channel.create` | `name, kind: "text" \| "voice"` | Any member. The name is kept as typed (≤ 32 characters). |
@@ -259,7 +269,7 @@ with no password gets a temporary one through `member.resetPin`.
 | `member.role` | `uid, role: "mod" \| "member"` | Owner only. |
 | `owner.claim` | `key` | Becomes owner if `key` is the server's admin key. |
 | `view` | `view: "board" \| "draw" \| "space" \| null` | Which shared view you're looking at (null = chat). Being on one makes your session visible (see *Presence*). When's good is not a view. |
-| `search` | `q, channelId?` | → `search.results { q, channelId?, messages }` (newest first, ≤ 50, full messages with `reply`/`reactions`). Words must all appear (case-insensitive); `from:Name` (name prefix), `has:image` / `has:gif` / `has:link`; quotes keep a phrase together. Scope: one channel, or every live text channel plus your Personal space. Encrypted notes (`e1:`) never match — clients search those on the device after decrypting. 6 burst / 1 per 2 s. |
+| `search` | `q, channelId?` | → `search.results { q, channelId?, messages }` (newest first, ≤ 50, full messages with `reply`/`reactions`). Words must all appear (in any case, accented and non-Latin letters too); `from:Name` (name prefix; `from:"Two Words"`), `has:image` / `has:gif` / `has:link`; quotes keep a phrase together (`web/js/search-terms.js`). Only the first 200 characters are looked for; `q` comes back whole. Scope: one channel, or every live text channel plus your Personal space. Encrypted notes (`e1:`) never match — clients search those on the device after decrypting. 6 burst / 1 per 2 s. |
 | `pin` | `id, on` | Pin/unpin a message (anyone who can see it; ≤ 50 per channel → `too_many`) → `pinned { id, channelId, pinnedAt \| null, by }` to everyone who can see it. Deleting a message unpins it. |
 | `pins` | `channelId` | → `pins { channelId, messages }` (most recently pinned first). Messages carry `pinnedAt` everywhere (history, live, search). |
 | `space.game` | `g, d` | Space mini-games: `g` = game name (`[a-z]{1,16}`), `d` = any JSON ≤ 512 bytes. Relayed to everyone else on Space as `space.game { sid, g, d }`; never stored. Games today: `sync`, `ball`, `tag`, `fx`, `throw`, `lap` — see *Space*. |
@@ -328,14 +338,14 @@ with no password gets a temporary one through `member.resetPin`.
 | `join.request` / `join.resolved` | `user` / `uid, approved, by, user?` | Someone's waiting (owner/mods only) / was let in (with `user`, to everyone) or turned away. |
 | `view` | `sid, view` | A session switched views. |
 | `cursor` | `sid, view, a` | Another person's pointer (only sent to people on that view). |
-| `notify` | `mode, topic, quiet` | Your push settings; subscribe to `topic` in the ntfy app. Also in `ready.notify`. `quiet`: see *Extras* › Quiet hours. |
+| `notify` | `mode, topic, quiet` | Your push settings, to every device of yours when one of them changes them; subscribe to `topic` in the ntfy app. Also in `ready.notify`. `quiet`: see *Extras* › Quiet hours. |
 | `ping` | `from, text` | Play a ping sound; show who and what. |
 | `draw.*` / `drawing` | see above / `drawing { id, media, uid, ts, page? }` | Updates for people on the draw view (`draw.seg` carries `l` when it isn't 0, and `pg`; `draw.wipe {l, by, pg, all?}`; `draw.board { canvas, board }` when the board changes) / a picture of a drawing on the board (`/media/<media>`), to everyone. |
 | `space.state` / `space.pos` | `players[], me` / `sid, x, y, d` | Positions on the space view; `me` = where you stood last time (null the first time) — spawn there. |
 | `reaction` | `messageId, channelId, emoji, uid, on` | Someone added/removed a reaction. History messages carry `reactions: [{ emoji, uids }]`. |
 | `signal` | `from: sid, data` | |
 | `poll` / `sound` / `sound.added` / `sound.deleted` / `away` / `shelf` / `unread.counts` / `hang` / `hang.cancelled` / `hang.now` | | See *Extras*. `ready` also carries `sounds` and `hangs`; `notify` carries `quiet`. |
-| `error` | `code, message, re?` | `re` = the request type that failed. Codes: `already_hello bad_away bad_bitrate bad_chime bad_emoji bad_frame bad_game bad_gif bad_hang bad_image bad_index bad_json bad_key bad_kind bad_layer bad_login bad_name bad_pin bad_poll bad_position bad_quiet bad_role bad_roll bad_seal bad_slots bad_stroke bad_subscription bad_token bad_url bad_vault bad_version bad_video banned busy denied empty forbidden internal last_channel locked name_taken no_channel no_device no_emoji no_hang no_hello no_invite no_link no_message no_page no_peer no_pin no_request no_sound no_user no_version no_video not_in_voice pending pin_required slow_down stale_page too_long too_many unavailable unknown_type weak_pin` (`test/unit.test.mjs` checks this list against the server). Uploads have their own: *HTTP* › Failures. |
+| `error` | `code, message, re?, id?` | `re` = the request type that failed (`id`: for an `edit`, its message). Codes: `already_hello bad_away bad_bitrate bad_chime bad_emoji bad_frame bad_game bad_gif bad_hang bad_image bad_index bad_json bad_key bad_kind bad_layer bad_login bad_name bad_pin bad_poll bad_position bad_quiet bad_role bad_roll bad_seal bad_slots bad_stroke bad_subscription bad_token bad_url bad_vault bad_version bad_video banned busy denied edited empty forbidden internal last_channel locked name_taken no_channel no_device no_emoji no_hang no_hello no_invite no_link no_message no_page no_peer no_pin no_request no_sound no_user no_version no_video not_in_voice pending pin_required slow_down stale_page too_long too_many unavailable unknown_type weak_pin` (`test/unit.test.mjs` checks this list against the server). Uploads have their own: *HTTP* › Failures. |
 
 Shapes: `Channel { id, name, kind, position, lastMessageAt, bitrate? }` (`bitrate` on voice channels: bits/s for everyone in it, null = each person's own),
 `User { id, name, color, lastSeen, role, avatar, look, away?, chime?, invitedBy?, invite? }` (`lastSeen` is always 0 now — there's no presence; `invitedBy`/`invite` only on waiting-room entries, see *Identity* › Waiting room),
@@ -397,7 +407,8 @@ Personal space, `replyTo` may point at any message you can read — that's
 A shared when2meet-style planner, Monday–Sunday. Times are **slots** =
 half hours since the Unix epoch (`floor(ms / 1_800_000)`), so everyone sees
 the same moments in their own time zone.
-- `when.get` → `when.all { people: [{ uid, slots }] }`.
+- `when.get` → `when.all { people: [{ uid, slots }] }`, one entry per person
+  (merged accounts' times are put together).
 - `when.set { slots }` replaces your whole set (≤ 1000 slots, only from the
   start of last week to the end of the week after next are kept; empty =
   clear) →
@@ -593,11 +604,19 @@ additive: older clients ignore the new message types and fields (they show
 `/roll` results and poll questions as plain text, doodle reactions as a
 `<d:…>` token).
 
+### Links in messages (client only)
+A bare `http(s)://…` runs up to a space, `<`, `>` or the `||` that closes a
+spoiler. What closes the sentence or the formatting around it isn't part of it:
+`. , ! ? ; : ' "`, `*` and `~`, and (on the web since 2026-12-24) a `)` with no
+`(` in the link, so `…/wiki/Yap_(food)` is whole.
+
 ### Spoilers (client only)
 `||like this||` in a message body is a spoiler: drawn as a solid block that
 reveals on tap/click (per message, not remembered). Works inside replies,
 search results, pins and quotes. Pushes say `▒▒▒` instead of the text.
-Unclosed `||` is plain text. Not inside code spans.
+Unclosed `||` is plain text. Not inside code spans. Find spoilers before links:
+one that ends in a link (`||https://…||`) is a spoiler like any other (the web
+and the pushes showed it in the clear until 2026-12-24).
 
 ### YouTube links → Watch together (client only)
 A message whose body has a YouTube link (`youtube.com/watch?v=ID`,
@@ -647,7 +666,9 @@ divider. Never a popup, never a badge for being away.
   `mentions` (treat it as unknown, not 0).
 - Mentions that arrived while you were away: ask for counts on every `ready`
   (for the channels with something unread) and show `mentions` as the
-  channel's mention badge and "for you" in Catch up, like a live mention.
+  channel's mention badge and "for you" in Catch up, like a live mention. The
+  web asks again a second after an unread message is deleted, and takes the
+  count as it is: `n` 0 means nothing there is new any more.
   Catch up lists the channels that mention you first and offers **Mark all
   read** (every channel read up to its `lastMessageAt`).
 - A device that has never read anything (a newcomer, or you on a new device)
@@ -1081,13 +1102,13 @@ client should do (the web's is `web/js/gate-worklet.js`, with tests):
 | …stays open | while above `max(sensitivity − 6 dB, noise floor + 8 dB)` (hysteresis), then a **450 ms hold** |
 | Noise floor | the quietest 10 ms block in each 500 ms, the quietest of the last 8 of those (ignore digital silence) |
 | Pre-roll | voice activity only: send audio **40 ms late**, so opening includes the 40 ms before the trigger (first syllables aren't clipped). Never in push-to-talk or always-on. |
-| Push-to-talk | open while held, plus a **200 ms tail** after release |
+| Push-to-talk | open while held, plus a **200 ms tail** after release. A key you may have let go never keeps it open: losing the window's focus lets go, and so does ⌘ (macOS sends a page no key-up for a key let go while ⌘ is down), until the key repeats without ⌘. Shift, Control, Option and ⌘ as the key are read from the events themselves: any other key whose event says it's up lets go too (except while AltGr is down, when Windows says Control and Alt are up). |
 | Fades | 5 ms in, 15 ms out (no clicks) |
 | Music mode + voice activity | behaves as always-on (a gate cuts quiet passages out of music) |
 | Mute / deafen | a hard switch outside the gate, so it holds even if audio processing stalls |
 | Talking while muted | measure the level before the mute; when the gate *would* open (or push-to-talk is pressed) while you're muted, show "You're muted" by the Mute button, at most once every **5 s**. Only the first of those since you muted (or joined a call muted) plays a soft blip; after that it's just the words, so staying muted while you talk to someone in the room doesn't beep every 5 s. The first time ever on a device, say once what that sound means ("That sound means you're muted. Turn it off in Settings › Voice."). Neither while another of your own devices is in the same call, unmuted (you're talking through that one). Setting: **Remind me when I talk while muted** (on). |
 | Push-to-talk click | a quiet click, for your own ears only, when push-to-talk opens and when it closes (after the tail). Setting: **Push-to-talk click** (on). |
-| Double-tap to stay live | push-to-talk pressed twice within 400 ms latches it open ("Live — tap to stop" by the button); the next press closes it. |
+| Double-tap to stay live | push-to-talk pressed twice within 400 ms latches it open ("Live — tap to stop" by the button); the next press closes it. It lasts for that call: leaving, or moving to another channel, ends it too, and a call never starts with it on (a dropped connection is the same call). |
 | Push-to-mute | while a push-to-mute key is held you're muted (a "cough button"), whatever the mode. Nothing is saved or sent (`voice.state` unchanged; others hear silence), and it never sets off the talking-while-muted reminder. |
 
 *(Reading the level from WebRTC stats instead of the samples: a media
@@ -1249,7 +1270,15 @@ hand over when **both** do it.
   call yourself and then show yourself as "reconnecting…".
 - `voice { sid, channelId: null, lost: true }` — that session's socket closed
   while it was in voice (no `voice.leave`). It may come back as a `prev`. A
-  deliberate `voice.leave` never carries `lost`.
+  deliberate `voice.leave` never carries `lost`, and neither does a session the
+  server ended (since 2026-12-27; banned, or its device signed out): it isn't
+  coming back, so nobody keeps their side.
+- **Banned or signed out in a call, your own side:** leave the call and close
+  the mic at once (`error` `banned`/`denied`, a close with 4001 or 4003 "wrong
+  invite key", or `bad_token` after a reconnect). Audio goes straight between
+  people, so it would go on without the server. The others also let go of
+  anyone they're keeping ("reconnecting…") when a `user` event says that
+  account is `banned`.
 - Nothing else changes: signals still go `to` a sid, the server never sees
   audio, and a resume costs one HMAC check.
 
@@ -1258,7 +1287,8 @@ hand over when **both** do it.
    outgoing signals (ICE candidates, offers) instead of sending them.
    Remember `{ sid: <your old sid>, key: <its resumeKey>, at: now }`.
 2. Not back in voice within **20 s**: give up — close every connection and
-   join as a newcomer when you're connected again.
+   join as a newcomer when you're connected again (unless that's **5
+   minutes** later or more: *Away for 5 minutes or more*, below).
 3. On `ready` (a new sid): first *match* `ready.sessions` (below). Any kept
    connection whose far side isn't in `ready.sessions` stays, waiting: they
    may be reconnecting too (after a deploy everyone is). Then send
@@ -1326,6 +1356,25 @@ audio on the web):
   (forgets it). It goes on ×, on joining any voice channel, and when the
   10 minutes are up.
 
+### Away for 5 minutes or more (client only)
+Since 2026-12-27, web. A page that was out of touch with the server for **5
+minutes or more** during a call, because its computer slept or its connection
+was gone, doesn't go back in by itself: nobody may be at that computer any
+more, and its microphone would be live.
+- Remember when the server was last heard (any frame; the heartbeat makes that
+  every 15 s at least) by a clock that goes on during sleep (web: `Date.now()`;
+  timers and `performance.now()` can stand still). Compare on every frame
+  before noting it, on a timer, and on every report from the mic, so the first
+  thing that runs after waking notices, whether the socket survived or not.
+- 5 minutes or more: leave the call (`voice.leave` if the socket is up), close
+  the mic, stop a screen share, no leave chime for yourself. Without a
+  connection this happens when the 5 minutes are up, not once it's back.
+- Then offer **You were in {channel}.** with **Rejoin**, as above, once
+  connected. This one has no 10 minutes: it stays until Rejoin, × or joining
+  a voice channel, through a restart too (keep `away: true` with the
+  `{channelId, at}` above, and don't look at its `at`).
+- Less than 5 minutes: exactly as in *Keeping calls across reconnects*.
+
 ## Updates
 
 **Web.** `tools/stamp.mjs` (run by `npm install`, `npm run dev`, `dev:test`,
@@ -1339,8 +1388,11 @@ survive get a `build` message when the new version first starts.
 - Only `style` differs → the page points its stylesheet
   (`link[rel=stylesheet]`) at `?v=<style>`: swapped in place, no reload.
 - `app` differs → an "update ready" bar, and the page reloads itself once it's
-  safe: not in voice, nothing typed, no dialog open, and the tab hidden or
-  idle for 5 minutes. The draft, channel and open place survive the reload.
+  safe: not in voice, nothing typed, no dialog open, the tab hidden or
+  idle for 5 minutes, and the server heard in the last 2 minutes by the clock
+  on the wall (without a connection a reload is a browser error page, and a
+  computer that just woke up still thinks it's connected). The draft, channel
+  and open place survive the reload.
 
 Native clients ignore `build`, and so does the OBS page (`/obs`).
 
@@ -1378,7 +1430,7 @@ tools read it as `tools/instance.mjs` says). Unset key = admin API off.
 | Endpoint | |
 |---|---|
 | `GET /api/admin/stats` | `{ hub: { databaseBytes, messages, users, channels, emojis, sessions, pending }, media: { blobs, bytes, databaseBytes } }`: row counts and database sizes (each database's limit is 1 GB on the free plan). |
-| `GET /api/admin/export?after=<ts>` | The chat database, paged 5000 messages at a time (follow `next` until `null`): archived channels, deleted messages (`deletedAt`, as empty rows), deleted emojis, and on the first page reactions, edits, strokes, drawings (pictures, `drawPages`, `drawVersions`), poll votes, sounds, hangs, invites, links, the mod log, device-token hashes and Draw's page number. **Not in it:** When's good, browser push subscriptions, sign-in lockouts, the media trash, and the server's own bookkeeping (Watch together's state, its address, the voice resume secret). After a restore, When's good and Watch start empty, and browser pushes come back as each browser opens Yap again. |
+| `GET /api/admin/export?after=<ts>` | The chat database, paged 5000 messages at a time (follow `next` until `null`): archived channels, deleted messages (`deletedAt`, as empty rows), deleted emojis, and on the first page reactions, edits, strokes, drawings (pictures, `drawPages`, `drawVersions`), poll votes, sounds, hangs, invites, links, the mod log, device-token hashes and Draw's page number. A page also ends early once it holds about 2 million characters. With `&paged=1` (since 2026-12-24; `tools/backup.mjs` asks for it) the first page leaves out the tables that grow with use and names them in `more` (reactions, edits, strokes, `drawVersions`, poll votes, the mod log): `GET /api/admin/export?table=<name>&after=0` → `{ rows, next }`, on with `after=<next>` until `null`. All in one page, they'd one day pass the 32 MiB a Durable Object can answer with, and every backup would fail from then on. **Not in it:** When's good, browser push subscriptions, sign-in lockouts, the media trash, and the server's own bookkeeping (Watch together's state, its address, the voice resume secret). After a restore, When's good and Watch start empty, and browser pushes come back as each browser opens Yap again. |
 | `GET /api/admin/media` | Every stored file `{ id, mime, size }` (emojis, pictures, avatars, drawings, doodles, clips, sealed pictures). |
 | `GET /api/admin/media/<id>` | One stored file's bytes, `Cache-Control: no-store` (backups use this, so nothing a post's deletion should erase lingers in a cache). |
 | `POST /api/admin/emoji?name=N` | Add an emoji without a live session (bulk imports); body = image bytes. Uploader shows as `admin`. |
@@ -1389,7 +1441,7 @@ tools read it as `tools/instance.mjs` says). Unset key = admin API off.
 | `POST /api/admin/merge-users?from=<dup uid>&into=<real uid>` | Merge a duplicate account: `from` reads as `into` everywhere (messages, emojis, deletes) and leaves the member list; its devices adopt `into` on reconnect. Nothing is rewritten. Everyone is bounced to reconnect. |
 | `POST /api/admin/unmerge-user?alias=<uid>` | Undo a merge. |
 | `POST /api/admin/media-put` | Store a file from a backup (pictures, clips, sealed pictures; content-addressed) → `{ ok, id, mime }`. For restores. |
-| `POST /api/admin/import` | Rebuild from a backup: `{phase:'check'}`, `{phase:'begin', data}` (all tables but messages), `{phase:'messages', messages}` (pages), `{phase:'finish'}`. **Only into an empty server** (no users, no messages) — 409 otherwise. |
+| `POST /api/admin/import` | Rebuild from a backup: `{phase:'check'}`, `{phase:'begin', data}` (all tables but messages), `{phase:'rows', table, rows}` (more of one of the tables that grow, in pieces: `begin` can't be over 32 MiB either), `{phase:'messages', messages}` (pages), `{phase:'finish'}`. **Only into an empty server** (no users, no messages) — 409 otherwise. |
 | `POST /api/admin/restore?to=<ISO time>` | **Point-in-time recovery** of the chat database to any moment in the last 30 days (Cloudflare keeps this history). Restarts the server; clients reconnect. Returns `undo` — `POST ?bookmark=<undo>` reverses it. |
 
 `tools/backup.mjs` pulls a full snapshot (`backups/yap-YYYY-MM-DD.json.gz` +

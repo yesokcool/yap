@@ -9,12 +9,12 @@ import { GifPicker, gifHtml, watchGifs, forgetGifs, reportShare } from '../gifs.
 import { EmojiPicker, EmojiSuggest, encodeEmojis, plainEmojis, uploadEmoji } from '../emoji.js';
 import { confirmSheet } from '../sheet.js';
 import { encryptBlob, isEncryptedNote } from '../vault.js';
-import { $, MAX_BODY, MAX_PICTURE, TYPING_SEND_EVERY, coarsePointer, conn, emojiList, emojisByName, findMessage, isPersonalChannel, personalId, sealedHere, state } from './state.js';
-import { autosize, avatar, hideToast, insertAtCaret, kb, openedBy, toast } from './ui.js';
+import { $, MAX_BODY, MAX_PICTURE, MAX_POLL_QUESTION, TYPING_SEND_EVERY, coarsePointer, conn, emojiList, emojisByName, findMessage, isPersonalChannel, personalId, sealedHere, state } from './state.js';
+import { autosize, avatar, hideToast, insertAtCaret, kb, openedBy, tell, toast } from './ui.js';
 import { postBlob, postImage } from './uploads.js';
 import { nodeCache, renderMessages } from './messages.js';
 import { askUnlock, sealNote } from './personal.js';
-import { queueSend } from './chat.js';
+import { queueEdit, queueSend } from './chat.js';
 
 let lastTypingSent = 0;
 
@@ -144,7 +144,9 @@ export function startEdit(id) {
     if (!note || note === 'pending' || note.error) return toast('Unlock your Personal space to edit that.');
     text = note.text ?? '';
   }
-  state.editing = { id: m.id, channelId: m.channelId, note, draft: state.editing ? state.editing.draft : input.value };
+  // (`m` is kept: after a reconnect the chat has only its newest messages, and an older one you're editing isn't among them.)
+  // (`from` is the text you're changing as it is now: your other device may change it while you write.)
+  state.editing = { id: m.id, channelId: m.channelId, m, from: { body: m.body, editedAt: m.editedAt }, note, draft: state.editing ? state.editing.draft : input.value };
   input.value = plainEmojis(text);
   autosize();
   input.focus();
@@ -161,41 +163,38 @@ export function cancelEdit() {
 }
 
 function saveEdit(body) {
-  const { id, note } = state.editing;
-  const m = findMessage(id);
-  if (!body.trim() && !m?.gif && !m?.image && !note?.gif && !note?.image) {
+  const { id, note, from } = state.editing;
+  const m = findMessage(id) ?? state.editing.m;
+  if (!body.trim() && !m.gif && !m.image && !note?.gif && !note?.image) {
     cancelEdit();
     return askDelete(id);
   }
-  // Nothing goes out while offline (edits aren't queued like new messages): the edit stays open
-  // instead of looking saved and coming back as the old text.
-  if (m && body !== (note ? note.text : m.body) && !conn?.open) return toast('Not connected right now. Your edit is still here; save it again in a moment.');
-  if (m && note) {
+  // Said here, with the edit still open: the page shows an edit before the server has answered.
+  if (m.poll && body !== from.body && body.length > MAX_POLL_QUESTION) return toast(`A poll's question can be up to ${MAX_POLL_QUESTION} characters.`);
+  // Known to be offline: the edit stays open instead of looking saved. (On a connection that turns
+  // out to be dead, it goes again once there's a new one: chat.js › Edits.)
+  if (body !== (note ? note.text : from.body) && !conn?.open) return toast('Not connected right now. Your edit is still here; save it again in a moment.');
+  if (note) {
     // Encrypted note: re-seal the new text with whatever GIF/picture it had.
     if (body !== note.text) {
       sealNote({ ...note, text: body }).then((sealed) => {
-        conn?.send({ t: 'edit', id, body: sealed });
-        Object.assign(m, { body: sealed, editedAt: Date.now() });
+        queueEdit(m, sealed, body, from);
         renderMessages();
       });
     }
     cancelEdit();
     return;
   }
-  if (m && body !== m.body && m.channelId === personalId() && state.vault.wrap && body) {
+  if (body !== from.body && m.channelId === personalId() && state.vault.wrap && body) {
     // A plain note (e.g. a saved bookmark) in an encrypted space: seal what you add.
     sealNote({ text: body }).then((sealed) => {
-      conn?.send({ t: 'edit', id, body: sealed });
-      Object.assign(m, { body: sealed, editedAt: Date.now() });
+      queueEdit(m, sealed, body, from);
       renderMessages();
     });
     cancelEdit();
     return;
   }
-  if (m && body !== m.body) {
-    conn?.send({ t: 'edit', id, body });
-    Object.assign(m, { body, editedAt: Date.now() });
-  }
+  if (body !== from.body) queueEdit(m, body, body, from);
   cancelEdit();
   renderMessages();
 }
@@ -235,8 +234,8 @@ export function toggleEmojis() {
       insertAtCaret($('input'), char ?? `:${emoji.name}: `);
       if (!keepOpen) emojiPicker.close();
     },
-    onDelete: (emoji) => conn?.send({ t: 'emoji.delete', id: emoji.id }),
-    onRename: (emoji, name) => conn?.send({ t: 'emoji.rename', id: emoji.id, name }),
+    onDelete: (emoji) => tell({ t: 'emoji.delete', id: emoji.id }),
+    onRename: (emoji, name) => tell({ t: 'emoji.rename', id: emoji.id, name }),
     onUpload: async (blob, name) => {
       if (!state.sid) throw new Error('Not connected yet.');
       const emoji = await uploadEmoji(blob, name, state.sid, state.uploadToken);
@@ -336,7 +335,7 @@ export function deleteMessage(id) {
   const note = m && isEncryptedNote(m.body) ? state.notes.get(m.body) : null;
   const blobs = note?.image?.id ? [note.image.id] : undefined;
   if (state.replying?.id === id) cancelReply();
-  conn?.send({ t: 'delete', id, blobs });
+  tell({ t: 'delete', id, blobs });
 }
 
 // ── Pictures in messages ──────────────────────────────────────────────────
@@ -461,6 +460,8 @@ async function sendStaged(body) {
     reportShare(s.gif.slug, s.query);
     return renderMessages({ keep: 'bottom' });
   }
+  // What it answers is settled now: a reply you start while it uploads is the next message's.
+  const replyTo = sealed ? undefined : takeReply(channelId);
   toast('Sending picture…');
   let uploading = false;
   state.sendingPictures++; // (an update waits until it's sent: updates.js)
@@ -480,16 +481,27 @@ async function sendStaged(body) {
     }
     const { id } = await postImage('/api/image', blob);
     hideToast();
-    queueSend({ t: 'send', channelId, body, image: { id, width, height }, replyTo: takeReply(channelId) }, { draft });
+    queueSend({ t: 'send', channelId, body, image: { id, width, height }, replyTo }, { draft });
   } catch (err) {
     toast(`Couldn't send that picture: ${err.message}`);
     // The caption goes back in the box, and if it was the upload that failed (not the
     // picture), the picture goes back in the tray: Send tries again.
-    if (settings.channel !== channelId || state.editing) return;
-    input.value = input.value || plainEmojis(body);
+    const again = () => ({ ...s, url: URL.createObjectURL(s.file) });
+    if (settings.channel !== channelId) {
+      // You've moved on to another channel: they wait in their own (never over something new there).
+      if (!state.channels.has(channelId)) return;
+      if (draft && !state.drafts.get(channelId)?.trim()) state.drafts.set(channelId, draft);
+      if (uploading && !state.stagedDrafts.has(channelId)) state.stagedDrafts.set(channelId, again());
+      return;
+    }
+    if (state.editing) state.editing.draft ||= draft; // (back in the box after the edit)
+    else {
+      input.value ||= draft;
+      if (replyTo && !state.replying) startReply(replyTo);
+    }
     autosize();
     if (uploading && !state.staged) {
-      state.staged = { ...s, url: URL.createObjectURL(s.file) };
+      state.staged = again();
       renderStaged();
     }
   } finally {
@@ -508,7 +520,7 @@ export function openReactPicker(button) {
     readonly: true, // picking only: no upload/edit controls here
     emojis: emojiList,
     onPick: ({ char, emoji }) => {
-      conn?.send({ t: 'react', id: reactTarget, emoji: char ?? `<:${emoji.name}:${emoji.id}>`, on: true });
+      tell({ t: 'react', id: reactTarget, emoji: char ?? `<:${emoji.name}:${emoji.id}>`, on: true });
       reactPicker.close();
     },
     toast,

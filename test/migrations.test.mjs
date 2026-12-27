@@ -181,6 +181,13 @@ t('v21: filling drawings in again (after restoring an older backup) only adds th
   assert.deepEqual(rows(sql, 'SELECT id, pinned_at FROM draw_pages ORDER BY id'), [{ id: 1, pinned_at: 5 }, { id: 7, pinned_at: 10 }]);
 });
 
+t('v22: browser pushes from before stay, without a device until the browser says it', () => {
+  const sql = atVersion(21);
+  sql.exec("INSERT INTO push_subs (endpoint, user_id, p256dh, auth, created_at) VALUES ('https://push.example/1', 'u1', 'k', 'a', 5)");
+  migrate(sql);
+  assert.deepEqual(rows(sql, 'SELECT * FROM push_subs'), [{ endpoint: 'https://push.example/1', user_id: 'u1', p256dh: 'k', auth: 'a', created_at: 5, token_hash: null }]);
+});
+
 let failed = 0;
 for (const [name, fn] of cases) {
   try {

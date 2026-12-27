@@ -2,7 +2,9 @@
 // After a deploy the server's `ready` carries the new build (PROTOCOL.md ›
 // Updates). CSS-only changes swap in place; anything else reloads the page
 // once nobody would notice: not in voice, nothing typed or still sending, no
-// dialog open, and the tab hidden or idle. Until then a bar offers "Restart now".
+// dialog open, and the tab hidden or idle; and only while the server answers
+// (a reload without a connection is a browser error page, and Yap is gone).
+// Until then a bar offers "Restart now".
 
 import { settings } from '../settings.js';
 import { BUILD } from '../build.js';
@@ -10,6 +12,9 @@ import { $, state } from './state.js';
 import { drawBoard, watchParty } from './places.js';
 
 const IDLE_RELOAD_MS = 5 * 60_000;
+// Heard from the server this recently, or there may be no connection: a computer that just woke up
+// still thinks it's online. (Pongs come every 15 s, and every minute in a hidden tab.)
+const HEARD_MS = 2 * 60_000;
 let liveStyle = BUILD.style;
 let lastActivity = Date.now();
 
@@ -34,9 +39,12 @@ function renderUpdateBar() {
     <span class="spacer"></span><button class="btn small" data-action="update-now">Restart now</button>`;
 }
 
+/** (Once the server answers again, `ready` brings the build, and with it another look.) */
+const serverAnswers = () => state.status !== 'offline' && Date.now() - state.heardAt < HEARD_MS;
+
 function quietMoment() {
   // (Nothing written or on its way: a picture waiting in the tray, or still uploading, counts.)
-  return !state.voiceWanted && !$('input').value.trim() && !state.staged && !state.stagedDrafts.size && !state.sendingPictures && !state.outbox.length && !document.querySelector('dialog[open]') && !drawBoard?.drawing && !watchParty.busy()
+  return serverAnswers() && !state.voiceWanted && !$('input').value.trim() && !state.staged && !state.stagedDrafts.size && !state.sendingPictures && !state.outbox.length && !state.edits.size && !document.querySelector('dialog[open]') && !drawBoard?.drawing && !watchParty.busy()
     && (document.visibilityState === 'hidden' || Date.now() - lastActivity > IDLE_RELOAD_MS);
 }
 

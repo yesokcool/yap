@@ -31,6 +31,8 @@ const server = {
   erasedMidway: new Set(), // listed, but gone by the time it's fetched
   uploads: [],
   phases: [],
+  parts: [],
+  paged: null, // { tables, more } = answer like a server that pages the tables that grow
 };
 const fake = http.createServer((req, res) => {
   const chunks = [];
@@ -40,6 +42,17 @@ const fake = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
     const json = (value, status = 200) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
     if (req.headers.authorization !== 'Bearer test-admin') return json({ ok: false }, 401);
+    if (url.pathname === '/api/admin/export' && server.paged) {
+      // Like the real one since 2026-12-24, with three rows to a page.
+      const { tables, more } = server.paged;
+      const after = Number(url.searchParams.get('after'));
+      const table = url.searchParams.get('table');
+      const rows = table ? more[table] : server.messages;
+      const page = rows.slice(after, after + 3);
+      const next = after + 3 < rows.length ? after + 3 : null;
+      if (table) return json({ rows: page, next });
+      return json({ schema: 22, ...(after ? {} : { ...tables, more: Object.keys(more) }), messages: page, next });
+    }
     if (url.pathname === '/api/admin/export') return json({ schema: 18, channels: [], ...server.tables, messages: url.searchParams.get('after') === '0' ? server.messages : [], next: null });
     if (url.pathname === '/api/admin/stats') return json({ hub: { databaseBytes: 1, messages: server.messages.length }, media: { databaseBytes: 1 } });
     if (url.pathname === '/api/admin/media') return json([...server.blobs.values()].map((b) => ({ id: b.id, mime: b.mime, size: b.bytes.length })));
@@ -56,7 +69,8 @@ const fake = http.createServer((req, res) => {
     if (url.pathname === '/api/admin/import') {
       const part = JSON.parse(body);
       server.phases.push(part.phase);
-      return json({ ok: true, count: part.messages?.length ?? 0 });
+      server.parts.push(part);
+      return json({ ok: true, count: (part.messages ?? part.rows)?.length ?? 0 });
     }
     return json({ ok: false }, 404);
   });
@@ -145,7 +159,31 @@ await test('restore: the files the backup uses, and sealed pictures; nothing els
   const out = await tool('restore.mjs', [backupFile, '--to', BASE]);
   assert.deepEqual(server.uploads.sort(), ids(...Object.values(used), sealedNote));
   assert.match(out, /files: 7 \(2 this backup doesn't use left out\)/);
-  assert.deepEqual(server.phases, ['check', 'begin', 'messages', 'finish']);
+  assert.deepEqual(server.phases, ['check', 'begin', 'rows', 'messages', 'finish']);
+});
+
+await test('a server whose tables come in pages: the backup has every row, and a restore sends big tables in pieces', async () => {
+  const many = (n, make) => Array.from({ length: n }, (_, i) => make(i));
+  // Strokes: 5 MB of them, more than one request should carry.
+  const more = { strokes: many(10, (i) => ({ id: `s${i}`, data: 'x'.repeat(500_000) })), reactions: many(4, (i) => ({ message_id: `m${i}`, emoji: '👍' })), edits: [] };
+  server.paged = { tables: { emojis: [], users: [{ id: 'u1' }], channels: [], drawings: [], sounds: [] }, more };
+  server.messages = many(7, (i) => ({ id: `m${i}`, body: `hi ${i}`, ts: i + 1 }));
+  const dir = path.join(tmp, 'paged');
+  await tool('backup.mjs', [], { YAP_BACKUP_DIR: dir });
+  const file = path.join(dir, fs.readdirSync(dir).find((f) => f.endsWith('.json.gz')));
+  const backup = JSON.parse(zlib.gunzipSync(fs.readFileSync(file)));
+  for (const table of Object.keys(more)) assert.deepEqual(backup[table], more[table], table);
+  assert.deepEqual(backup.messages, server.messages);
+  assert.deepEqual([backup.users, backup.more, backup.next], [[{ id: 'u1' }], undefined, undefined]);
+  server.parts = [];
+  await tool('restore.mjs', [file, '--to', BASE]);
+  const [begin] = server.parts.filter((p) => p.phase === 'begin');
+  assert.deepEqual([begin.data.strokes, begin.data.users], [undefined, [{ id: 'u1' }]]);
+  const strokes = server.parts.filter((p) => p.phase === 'rows' && p.table === 'strokes');
+  assert.ok(strokes.length >= 3 && strokes.every((p) => JSON.stringify(p).length < 2.2 * 1024 * 1024), `${strokes.length} pieces`);
+  assert.deepEqual(strokes.flatMap((p) => p.rows), more.strokes);
+  assert.deepEqual(server.parts.filter((p) => p.table === 'reactions').flatMap((p) => p.rows), more.reactions);
+  server.paged = null;
 });
 
 await test('publish-desktop: the v2 update signature signs exactly what the apps check', async () => {

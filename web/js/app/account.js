@@ -2,12 +2,13 @@
 // password" prompt), your devices, sign-in alerts, starting over from the
 // waiting room, and Add to Home Screen.
 
-import { settings, save, keyProtocols, socketUrl } from '../settings.js';
-import { esc, formatTime } from '../format.js';
+import { settings, save, savedToken, keyProtocols, socketUrl } from '../settings.js';
+import { esc, formatPast, sameDay } from '../format.js';
 import { applySignInLink, checkKey, parseKey, sendHello, start } from '../app.js';
 import { $, coarsePointer, conn, state } from './state.js';
 import { swatches } from './ui.js';
 import { renderUserPanel } from './sidebar.js';
+import { leaveVoice } from './voice-ui.js';
 
 /** Waiting room › "Not you? Start over": forget this sign-in on this device and go back to the welcome form. */
 export function startOver() {
@@ -32,10 +33,20 @@ export function onHelloError(msg) {
     state.spareHandoff = null;
     return sendHello();
   }
+  // Signed out here and in again in another tab since: use that sign-in, don't wipe it.
+  // (Someone else's: `ready` loads the page again for them, app.js › startClean.)
+  const elsewhere = msg.code === 'bad_token' ? savedToken() : '';
+  if (elsewhere && elsewhere !== settings.token) {
+    save({ token: elsewhere });
+    return sendHello();
+  }
   const tried = state.helloPayload;
   state.helloPayload = null;
   const typed = tried?.login?.name ?? tried?.signup?.name;
-  if (msg.code === 'bad_token') save({ token: '' });
+  if (msg.code === 'bad_token') {
+    save({ token: '' });
+    leaveVoice('signed out'); // (signed out while this device was reconnecting to its call)
+  }
   const loginCodes = ['bad_token', 'pin_required', 'bad_login', 'locked', 'no_pin'];
   let mode = loginCodes.includes(msg.code) || tried?.login ? 'login' : 'signup';
   let error = msg.message;
@@ -158,7 +169,7 @@ export function bindPinDialog() {
     if (form.current.required && !form.current.value) return fail(state.secretKind === 'password' ? 'Type your current password first.' : 'Type your current password or PIN first.');
     if (chars(form.pin.value) < PASSWORD_MIN) return fail(TOO_SHORT);
     $('pin-error').hidden = true;
-    conn?.send({ t: 'account.pin', pin: form.pin.value, current: form.current.value || undefined });
+    if (!conn?.send({ t: 'account.pin', pin: form.pin.value, current: form.current.value || undefined })) fail('Not connected right now. Try again in a moment.');
   });
 }
 
@@ -215,10 +226,7 @@ export function renderDevices() {
   const list = $('devices-list');
   if (!list) return;
   const day = 86_400_000;
-  const when = (t) => {
-    const ago = Date.now() - t;
-    return ago < 120_000 ? 'just now' : ago < day ? `today, ${formatTime(t)}` : new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: ago > 300 * day ? 'numeric' : undefined });
-  };
+  const when = (t) => (Date.now() - t < 120_000 ? 'just now' : `${sameDay(t, Date.now()) ? 'today, ' : ''}${formatPast(t)}`);
   list.innerHTML = (state.devices ?? []).map((d) => `
     <li class="member device ${Date.now() - d.createdAt < day && !d.current ? 'new' : ''}">
       <span class="member-text">

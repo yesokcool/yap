@@ -5,7 +5,7 @@
 import { COLORS } from '../settings.js';
 import { esc, formatTime, sameDay, initial } from '../format.js';
 import { confirmSheet } from '../sheet.js';
-import { $, state } from './state.js';
+import { $, conn, state } from './state.js';
 
 export function insertAtCaret(input, text) {
   const start = input.selectionStart ?? input.value.length;
@@ -104,6 +104,16 @@ export function toast(text) {
   el.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (el.hidden = true), 4000);
+}
+
+/**
+ * Something you clicked, to the server. Messages wait for the connection (the outbox); these
+ * don't, so without one it says that nothing happened, instead of nothing at all. True if it went.
+ */
+export function tell(msg) {
+  if (conn?.send(msg)) return true;
+  toast('Not connected right now. Try again in a moment.');
+  return false;
 }
 
 export function hideToast() {

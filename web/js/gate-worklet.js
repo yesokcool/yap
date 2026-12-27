@@ -302,7 +302,12 @@ export class PttLatch {
     this.held = false;
   }
 
-  /** Off for good (the input mode changed). */
+  /** Let go of only to be safe, and it turns out to be down still: the same press goes on (never the second of a double-tap). */
+  again() {
+    this.held = true;
+  }
+
+  /** Off for good (the call is over, or the input mode changed). */
   reset() {
     this.held = false;
     this.latched = false;

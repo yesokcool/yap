@@ -107,6 +107,17 @@ server is serving — wrangler reloads, which restarts the Hub and drops every
 socket, like a deploy (a mere `touch` doesn't always reload). PROTOCOL.md ›
 Voice › Keeping calls across reconnects.
 
+### Noticing that the computer slept
+Nothing tells a page. Timers (and `performance.now()` in some browsers) stand
+still during sleep, the socket can look open for up to 25 s after waking, and
+now and then it really survived. So compare `Date.now()` with the last time the
+server was heard, and do it in whatever runs first: every frame (compare
+*before* noting it, or the first pong hides the gap), a timer, and in a call
+the gate's 20 ms reports. One "last heard" covers a sleep, a lost connection
+and one after the other (`web/js/app/voice-ui.js` › Away too long). To test it,
+move the page's `Date.now` on by the length of the sleep: that's all a page
+sees of one.
+
 ### Never silently lose the mic
 Browsers drop audio without telling the page: a mic is unplugged or another
 app grabs it (the track ends), the system default device changes (the old

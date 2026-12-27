@@ -49,6 +49,9 @@ const GHOST_MS = 30_000;
 // only, gone when it closes). After a reload, a refresh or a crash — anything
 // but leaving — a bar offers to go back in; a click is needed anyway to start
 // the audio. (PROTOCOL.md › Voice › Rejoin after a restart.)
+// The same bar when this page was away from its call for too long ("Away too
+// long", below): that one stays until you answer it (`away`), since nobody may
+// be at the computer for hours yet.
 
 const CALL_KEY = 'yap.call';
 const REJOIN_MS = 10 * 60_000;
@@ -63,9 +66,10 @@ function noteCall() {
 }
 
 function writeCallNote() {
-  if (!state.voiceChannel) return;
+  const note = state.voiceChannel ? { channelId: state.voiceChannel } : state.rejoin?.away ? { channelId: state.rejoin.channelId, away: true } : null;
+  if (!note) return;
   try {
-    sessionStorage.setItem(CALL_KEY, JSON.stringify({ channelId: state.voiceChannel, at: Date.now() }));
+    sessionStorage.setItem(CALL_KEY, JSON.stringify({ ...note, at: Date.now() }));
   } catch {}
 }
 
@@ -82,16 +86,16 @@ function forgetCall() {
 // What this tab's last page was in, read once as the page loads (before it joins anything).
 try {
   const last = JSON.parse(sessionStorage.getItem(CALL_KEY) || 'null');
-  if (typeof last?.channelId === 'string' && Number.isFinite(last.at) && Date.now() - last.at <= REJOIN_MS) state.rejoin = last;
+  if (typeof last?.channelId === 'string' && Number.isFinite(last.at) && (last.away || Date.now() - last.at <= REJOIN_MS)) state.rejoin = last;
 } catch {}
 addEventListener('pagehide', writeCallNote);
 
-/** "You were in Lounge." [Rejoin] ×, while it's still a voice channel and you left it ≤ 10 minutes ago. */
+/** "You were in Lounge." [Rejoin] ×, while it's still a voice channel and you left it ≤ 10 minutes ago (or were away). */
 export function renderRejoinBar() {
   const bar = $('rejoin-bar');
   const last = state.rejoin;
   const channel = last && state.channels.get(last.channelId);
-  const left = last ? last.at + REJOIN_MS - Date.now() : 0;
+  const left = last?.away ? Infinity : last ? last.at + REJOIN_MS - Date.now() : 0;
   if (last && left <= 0) forgetCall();
   const show = Boolean(channel?.kind === 'voice' && left > 0 && !state.voiceWanted && state.status === 'online');
   bar.hidden = !show;
@@ -100,7 +104,7 @@ export function renderRejoinBar() {
   bar.innerHTML = `<span>You were in <b>${esc(channel.name)}</b>.</span><span class="spacer"></span>
     <button class="btn small primary" type="button" data-action="rejoin-voice">Rejoin</button>
     <button class="icon-btn tiny" type="button" data-action="rejoin-dismiss" aria-label="Dismiss" title="Dismiss">${icon('x')}</button>`;
-  rejoinTimer = setTimeout(renderRejoinBar, left + 50);
+  if (Number.isFinite(left)) rejoinTimer = setTimeout(renderRejoinBar, left + 50);
 }
 
 /** The bar's Rejoin: the same as clicking the channel. */
@@ -113,6 +117,35 @@ export function rejoinVoice() {
 export function dismissRejoin() {
   forgetCall();
   renderRejoinBar();
+}
+
+// ── Away too long ─────────────────────────────────────────────────────────
+// A call survives a dropped connection, but not a laptop that slept for hours:
+// its page would go back in by itself, microphone live, with nobody (or anybody)
+// at the computer. So once this page has been out of touch with Yap for 5
+// minutes in a call — asleep, or without a connection — the call is over here:
+// the mic closes, and "You were in …" offers to go back in. Timers stand still
+// while a computer sleeps, so it goes by the clock on the wall, compared with
+// the last time the server was heard (every 15 s at least: the heartbeat).
+
+const AWAY_MS = 5 * 60_000;
+let inTouchAt = 0;
+let awayTimer = null;
+
+/** The server was heard (any frame): this page is awake and connected. */
+export function inTouch() {
+  if (!endIfAway() && state.status === 'online') inTouchAt = Date.now();
+  state.heardAt = Date.now(); // (after endIfAway: an update waiting for the call to end goes by the last time before this one)
+}
+
+/** Out of touch for too long in a call? Then it's over. Asked by a timer, by every frame, and by every report from the mic (50 a second: the first one after waking closes it). */
+function endIfAway() {
+  if (!state.voiceWanted) return false;
+  const away = Date.now() - inTouchAt;
+  if (away < 0) inTouchAt = Date.now(); // (the clock was set back)
+  if (away < AWAY_MS) return false;
+  leaveVoice('this device was asleep, or had no connection, for 5 minutes or more', { away: true });
+  return true;
 }
 
 export function onVoice(msg) {
@@ -377,13 +410,21 @@ voice.addEventListener('muted-talk', ({ detail: { blip } }) => {
 });
 voice.addEventListener('quality', () => renderChannels());
 voice.addEventListener('level', ({ detail: db }) => {
+  endIfAway();
   if ($('settings-dialog').open) renderMeter(db);
 });
 
-export async function joinVoice(channelId) {
+/** `back`: the call we were in before a reconnect goes on (not a new one). */
+export async function joinVoice(channelId, { back = false } = {}) {
   if (!channelId || state.voiceWanted === channelId) return;
   if (state.status !== 'online') return toast('Not connected yet.');
   state.voiceWanted = channelId;
+  // Every call starts with push-to-talk closed: a double-tap from the channel you're moving
+  // from, or from before you joined, doesn't make you live in this one.
+  if (!back && voice.pttLatched) voice.releasePtt();
+  inTouchAt = Date.now();
+  clearInterval(awayTimer);
+  awayTimer = setInterval(endIfAway, 5000);
   state.rejoin = null; // (any voice channel: the "You were in …" bar has done its job)
   voice.setChannelBitrate(state.channels.get(channelId)?.bitrate ?? null);
   renderVoicePanel();
@@ -395,6 +436,7 @@ export async function joinVoice(channelId) {
   try {
     let ice = await fetchIce();
     if (settings.relayOnly && !hasRelay(ice)) ice = await fetchIce();
+    if (state.voiceWanted !== channelId) return; // left while we asked: don't open the mic behind you
     if (settings.relayOnly && !hasRelay(ice)) toast("Hide my IP is on, but this server's voice relay isn't available, so you can't connect to anyone. Turn it off in Settings › Voice › Advanced to talk directly.");
     await voice.prepare(ice);
   } catch (err) {
@@ -413,16 +455,26 @@ export async function joinVoice(channelId) {
   });
 }
 
-export function leaveVoice() {
+/**
+ * Out of the call, mic closed: you pressed Leave, or `why` (for the call report) you can't stay in
+ * it. `away`: this page was away from it for too long, so Rejoin is offered.
+ */
+export function leaveVoice(why = 'you left', { away = false } = {}) {
   if (!state.voiceWanted) return;
+  const channelId = state.voiceWanted;
   state.voiceWanted = null;
   state.voiceChannel = null;
   state.rejoining = false;
+  clearInterval(awayTimer);
   forgetCall();
+  if (away) {
+    state.rejoin = { channelId, at: Date.now(), away: true };
+    writeCallNote();
+  }
   endResume();
   for (const sid of [...state.ghosts.keys()]) dropGhost(sid, { quiet: true });
-  conn?.send({ t: 'voice.leave' });
-  callEnded('you left');
+  if (state.status === 'online') conn?.send({ t: 'voice.leave' });
+  callEnded(why);
   stopClips();
   soundboard?.render();
   voice.stopScreen();
@@ -430,7 +482,7 @@ export function leaveVoice() {
   voice.stop();
   state.speaking.clear();
   state.peerStates.clear();
-  sounds.leave();
+  if (!away) sounds.leave(); // (no chime hours later, when a laptop is opened)
   stopStats();
   renderAll();
   maybeUpdate();

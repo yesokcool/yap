@@ -5,7 +5,7 @@ import { settings, api } from '../settings.js';
 import { icon } from '../icons.js';
 import { esc } from '../format.js';
 import { $, conn, isMod, state } from './state.js';
-import { avatar, hangWhen, holdFocus, toast } from './ui.js';
+import { avatar, hangWhen, holdFocus, tell, toast } from './ui.js';
 import { VIEWS, hereLink, watchParty } from './places.js';
 import { obsListening, voice, voiceMember } from './voice-ui.js';
 import { isUnread, updateTitle } from './chat.js';
@@ -251,7 +251,7 @@ export function bindLinkDialog() {
     if (dialog.returnValue !== 'add') return;
     const name = form.name.value.trim();
     const url = form.url.value.trim();
-    if (name && url) conn?.send({ t: 'link.add', name, url });
+    if (name && url) tell({ t: 'link.add', name, url });
   });
 }
 

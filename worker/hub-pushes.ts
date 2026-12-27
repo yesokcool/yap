@@ -35,13 +35,18 @@ export function notifySettings(hub: HubHost, uid: string): { mode: NotifyMode; t
   return { mode: row?.ntfy_mode ?? 'off', topic: row?.ntfy_topic ?? null, quiet: row?.quiet ? (JSON.parse(row.quiet) as QuietHours) : null };
 }
 
+/** Every one of your devices shows the same settings. */
+function tellDevices(hub: HubHost, uid: string) {
+  const notify = notifySettings(hub, uid);
+  for (const ws of hub.sockets()) {
+    if ((ws.deserializeAttachment() as Attachment).uid === uid) hub.send(ws, { t: 'notify', ...notify });
+  }
+}
+
 export function onQuiet(hub: HubHost, ws: WebSocket, me: Attachment, msg: Extract<ClientMessage, { t: 'notify.quiet' }>) {
   const quiet = msg.quiet === null ? null : cleanQuiet(msg.quiet);
   hub.sql.exec('UPDATE users SET quiet = ? WHERE id = ?', quiet ? JSON.stringify(quiet) : null, me.uid);
-  // Every one of your devices shows the same settings.
-  for (const other of hub.sockets()) {
-    if ((other.deserializeAttachment() as Attachment).uid === me.uid) hub.send(other, { t: 'notify', ...notifySettings(hub, me.uid) });
-  }
+  tellDevices(hub, me.uid);
 }
 
 export function onNotifySettings(hub: HubHost, ws: WebSocket, me: Attachment, msg: Extract<ClientMessage, { t: 'notify.settings' }>) {
@@ -50,7 +55,7 @@ export function onNotifySettings(hub: HubHost, ws: WebSocket, me: Attachment, ms
   // Keep the same topic across off/on so a phone stays subscribed.
   const topic = current.topic ?? (mode === 'off' ? null : newTopic());
   hub.sql.exec('UPDATE users SET ntfy_mode = ?, ntfy_topic = ? WHERE id = ?', mode, topic, me.uid);
-  hub.send(ws, { t: 'notify', mode, topic, quiet: notifySettings(hub, me.uid).quiet });
+  tellDevices(hub, me.uid);
 }
 
 /** Users who'd get a push: members with pushes on and somewhere to send them (ntfy and/or browsers). */
@@ -130,20 +135,25 @@ export function onPushSubscribe(hub: HubHost, ws: WebSocket, me: Attachment, msg
   if (!host || endpoint.length > 600 || !/^[A-Za-z0-9_-]{80,100}$/.test(p256dh) || !/^[A-Za-z0-9_-]{16,32}$/.test(auth)) {
     throw new ClientError('bad_subscription', 'That push subscription looks broken.');
   }
-  // Pages send their subscription again on every connect; only a new one is "turning browser pushes on".
   const known = hub.sql
-    .exec<{ p256dh: string; auth: string }>('SELECT p256dh, auth FROM push_subs WHERE endpoint = ? AND user_id = ?', endpoint, me.uid)
+    .exec<{ p256dh: string; auth: string; token_hash: string | null }>('SELECT p256dh, auth, token_hash FROM push_subs WHERE endpoint = ? AND user_id = ?', endpoint, me.uid)
     .toArray()[0];
   // The same one again writes nothing (row writes are a free-plan budget).
-  if (!known || known.p256dh !== p256dh || known.auth !== auth) {
+  // It goes when the device that sent it signs out (hub-accounts.ts › dropDevices).
+  const device = me.tokenHash ?? null;
+  if (!known || known.p256dh !== p256dh || known.auth !== auth || known.token_hash !== device) {
     hub.sql.exec(
-      'INSERT INTO push_subs (endpoint, user_id, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth',
-      endpoint, me.uid, p256dh, auth, Date.now(),
+      'INSERT INTO push_subs (endpoint, user_id, p256dh, auth, created_at, token_hash) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth, token_hash = excluded.token_hash',
+      endpoint, me.uid, p256dh, auth, Date.now(), device,
     );
   }
-  // Turning on browser pushes with pushes off means "pings and mentions".
-  // (A re-sent subscription leaves Off alone: it means Off.)
-  if (!known && notifySettings(hub, me.uid).mode === 'off') hub.sql.exec("UPDATE users SET ntfy_mode = 'pings' WHERE id = ?", me.uid);
+  // Turning on browser pushes with pushes off means "pings and mentions". Pages also send their
+  // subscription on every connect, and that leaves Off alone, even when the server had dropped it
+  // (this browser was signed out from elsewhere and is back): only `on` is someone's own press.
+  if (msg.on === true && notifySettings(hub, me.uid).mode === 'off') {
+    hub.sql.exec("UPDATE users SET ntfy_mode = 'pings' WHERE id = ?", me.uid);
+    return tellDevices(hub, me.uid);
+  }
   hub.send(ws, { t: 'notify', ...notifySettings(hub, me.uid) });
 }
 

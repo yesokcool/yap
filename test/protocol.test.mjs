@@ -313,6 +313,37 @@ await test('a send repeated after a reconnect (same nonce) gets the message it m
   for (const x of [a, b]) x.inbox = x.inbox.filter((m) => !(m.t === 'message' && m.message.body === body) && !(m.t === 'deleted' && m.id === second.message.id));
 });
 
+await test('a message or poll edited on another device before its send is repeated is still the same one; other words under its nonce are a new one', async () => {
+  const phone = new Client(ALICE);
+  phone.token = a.token;
+  await phone.open();
+  await phone.hello();
+  for (const extra of [{}, { poll: { options: ['yes', 'no'] } }]) {
+    const nonce = crypto.randomUUID();
+    const body = `lunch at noon? ${nonce}`;
+    const echo = () => a.next((m) => m.t === 'message' && m.nonce === nonce);
+    await new Promise((r) => setTimeout(r, 2200)); // the send limit is 1 per second after a burst
+    a.send({ t: 'send', channelId: 'general', body, nonce, ...extra });
+    const { id } = (await echo()).message;
+    for (const later of ['one', 'two']) { // (twice: what it said first is still known)
+      phone.send({ t: 'edit', id, body: `lunch at ${later}? ${nonce}` });
+      await a.next((m) => m.t === 'edited' && m.id === id && m.body.startsWith(`lunch at ${later}`));
+    }
+    a.send({ t: 'send', channelId: 'general', body, nonce, ...extra });
+    const again = (await echo()).message;
+    assert.equal(again.id, id, extra.poll ? 'the poll' : 'the message');
+    assert.equal(again.body, `lunch at two? ${nonce}`, 'as it reads now');
+    a.send({ t: 'send', channelId: 'general', body: `dinner? ${nonce}`, nonce });
+    const other = (await echo()).message;
+    assert.notEqual(other.id, id);
+    b.send({ t: 'history', channelId: 'general', limit: 20 });
+    const h = await b.next((m) => m.t === 'history' && m.channelId === 'general');
+    assert.deepEqual(h.messages.filter((m) => m.body.includes(nonce)).map((m) => m.id), [id, other.id]);
+  }
+  phone.close();
+  for (const x of [a, b]) x.inbox = x.inbox.filter((m) => !(m.t === 'message' && /^(lunch|dinner)/.test(m.message.body)) && !(m.t === 'edited' && m.body.startsWith('lunch')));
+});
+
 await test('empty and oversized messages are rejected', async () => {
   a.send({ t: 'send', channelId: 'general', body: '   ' });
   assert.equal((await a.next((m) => m.t === 'error')).code, 'empty');
@@ -737,6 +768,47 @@ await test('edit: your own messages only; everyone sees it; history keeps edited
   assert.ok(got.editedAt);
 });
 
+await test('an edit repeated after a reconnect (`was`): stored once, never over a newer edit, a deleted message or a note sealed meanwhile; always answered, with the id', async () => {
+  const say = async (body, channelId = 'general') => {
+    const nonce = rid();
+    a.send({ t: 'send', channelId, body, nonce });
+    return (await a.next((x) => x.t === 'message' && x.nonce === nonce)).message.id;
+  };
+  const edited = (id) => a.next((x) => x.t === 'edited' && x.id === id);
+  const refused = (id) => a.next((x) => x.t === 'error' && x.re === 'edit' && x.id === id);
+  const id = await say('meet at 7');
+  // It never arrived: it goes in now.
+  a.send({ t: 'edit', id, body: 'meet at 8', was: 0 });
+  const first = await edited(id);
+  assert.equal(first.body, 'meet at 8');
+  await b.next((x) => x.t === 'edited' && x.id === id);
+  // It had arrived, and only the answer was lost: the same answer again, to this device alone.
+  a.send({ t: 'edit', id, body: 'meet at 8', was: 0 });
+  assert.deepEqual(await edited(id), first);
+  await assert.rejects(b.next((x) => x.t === 'edited' && x.id === id, 300));
+  // Edited somewhere else since: the newer text stays.
+  a.send({ t: 'edit', id, body: 'meet at 9' });
+  const newer = await edited(id);
+  a.send({ t: 'edit', id, body: 'meet at 10', was: first.editedAt });
+  assert.equal((await refused(id)).code, 'edited');
+  // Without `was` (every app before this, and an edit's first try) it's as it always was.
+  a.send({ t: 'edit', id, body: 'meet at 11' });
+  assert.ok((await edited(id)).editedAt >= newer.editedAt);
+  a.send({ t: 'delete', id });
+  await a.next((x) => x.t === 'deleted' && x.id === id);
+  a.send({ t: 'edit', id, body: 'meet at 12', was: 0 });
+  assert.equal((await refused(id)).code, 'no_message');
+  // A note that was encrypted in the meantime (which isn't an edit) is never plain text again.
+  const note = await say('plain note', `p_${a.uid}`);
+  const sealed = `e1:${crypto.randomBytes(60).toString('base64url')}`;
+  a.send({ t: 'personal.seal', notes: [{ id: note, body: sealed }] });
+  assert.equal((await edited(note)).body, sealed);
+  a.send({ t: 'edit', id: note, body: 'plain note, longer', was: 0 });
+  assert.equal((await refused(note)).code, 'edited');
+  a.send({ t: 'delete', id: note });
+  await a.next((x) => x.t === 'deleted' && x.id === note);
+});
+
 // ── Custom emojis ───────────────────────────────────────────────────────
 const PNG_1PX = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
 // Same image + unique trailing bytes = a distinct emoji (different content hash).
@@ -838,6 +910,20 @@ if (ADMIN) {
     assert.ok(first.channels.length && first.users.length && first.emojis.length);
     assert.ok(first.schema >= 3);
     assert.ok(messages.some((m) => m.id === sentId && m.deletedAt), 'deleted message is in the backup');
+    // Paged: the tables that grow come on their own, and hold the very same rows.
+    const get = (q) => fetch(`${BASE}/api/admin/export?${q}`, auth);
+    const paged = await (await get('paged=1&after=0')).json();
+    assert.ok(paged.more.includes('strokes') && paged.more.includes('reactions'));
+    assert.deepEqual([...Object.keys(paged).filter((k) => k !== 'more'), ...paged.more].sort(), Object.keys(first).sort(), 'nothing is left out');
+    const sorted = (rows) => rows.map((r) => JSON.stringify(r)).sort();
+    for (const table of paged.more) {
+      assert.equal(paged[table], undefined);
+      const { rows, next } = await (await get(`table=${table}&after=0`)).json();
+      assert.equal(next, null);
+      assert.deepEqual(sorted(rows), sorted(first[table]), table);
+      if (rows.length && table !== 'modLog') assert.deepEqual((await (await get(`table=${table}&after=${rows.length + 1_000_000}`)).json()).rows, []);
+    }
+    assert.equal((await get('table=users&after=0')).status, 400, 'only those tables');
     const media = await (await fetch(`${BASE}/api/admin/media`, auth)).json();
     assert.ok(media.some((m) => m.id === emoji.id));
   });
@@ -1164,7 +1250,8 @@ if (ADMIN) {
     await admin(`/api/admin/role?uid=${t.uid}&role=banned`, { method: 'POST' });
     assert.equal((await t.next((m) => m.t === 'error')).code, 'banned', 'told why');
     assert.equal(await closed, 4003);
-    await b.next((m) => m.t === 'voice' && m.sid === t.ready.sid && m.channelId === null);
+    const left = await b.next((m) => m.t === 'voice' && m.sid === t.ready.sid && m.channelId === null);
+    assert.equal('lost' in left, false, 'gone, not lost: nobody keeps the call for them');
     await b.next((m) => m.t === 'session.leave' && m.sid === t.ready.sid);
   });
 
@@ -1366,7 +1453,7 @@ await test('browser pushes: subscribe, an @mention arrives encrypted + VAPID-sig
   const endpoint = `http://127.0.0.1:${PUSH_PORT}/push/${rid()}`;
   b.send({ t: 'push.subscribe', endpoint: 'javascript:alert(1)', keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(auth) } });
   assert.equal((await b.next((m) => m.t === 'error' && m.re === 'push.subscribe')).code, 'bad_subscription');
-  b.send({ t: 'push.subscribe', endpoint, keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(auth) } });
+  b.send({ t: 'push.subscribe', endpoint, keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(auth) }, on: true });
   assert.notEqual((await b.next((m) => m.t === 'notify')).mode, 'off', 'subscribing turns pushes on');
   a.send({ t: 'send', channelId: 'general', body: `@${BOB} browser push?`, nonce: 'wp' });
   const sent = (await a.next((m) => m.t === 'message' && m.nonce === 'wp')).message;
@@ -1421,6 +1508,8 @@ await test('pushes turned off stay off, though the browser sends its subscriptio
   b.send({ t: 'notify.settings', mode: 'off' });
   assert.equal((await b.next((m) => m.t === 'notify')).mode, 'off');
   b.send(subscribe);
+  assert.equal((await b.next((m) => m.t === 'notify')).mode, 'off', 'a browser that only says it has a subscription turns nothing on');
+  b.send({ ...subscribe, on: true }); // the switch in Settings
   assert.equal((await b.next((m) => m.t === 'notify')).mode, 'pings', 'turning on browser pushes turns pushes on');
   b.send({ t: 'notify.settings', mode: 'off' });
   assert.equal((await b.next((m) => m.t === 'notify')).mode, 'off');
@@ -1429,6 +1518,123 @@ await test('pushes turned off stay off, though the browser sends its subscriptio
   b.send({ t: 'push.unsubscribe', endpoint: subscribe.endpoint });
   b.send({ t: 'notify.settings', mode: 'pings' }); // back as the later tests expect
   assert.equal((await b.next((m) => m.t === 'notify')).topic, bTopic);
+});
+
+await test('the push mode changed on one device shows on your others that are open, and nobody else hears of it', async () => {
+  const other = new Client('b-laptop');
+  other.token = b.token;
+  await other.open();
+  await other.hello();
+  assert.equal(other.ready.notify.mode, 'pings');
+  const heard = async (mode) => {
+    for (const device of [b, other]) assert.deepEqual(await device.next((m) => m.t === 'notify'), { t: 'notify', mode, topic: bTopic, quiet: null }, `${device.name}: ${mode}`);
+  };
+  b.send({ t: 'notify.settings', mode: 'all' });
+  await heard('all');
+  other.send({ t: 'notify.settings', mode: 'off' });
+  await heard('off');
+  // Switching browser pushes on turns pushes on: the others hear that too. Sent again on a reconnect, it changes nothing for them.
+  const ua = crypto.createECDH('prime256v1');
+  ua.generateKeys();
+  const subscribe = { t: 'push.subscribe', endpoint: `http://127.0.0.1:${PUSH_PORT}/push/${rid()}`, keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(crypto.randomBytes(16)) } };
+  other.send({ ...subscribe, on: true });
+  await heard('pings');
+  other.send(subscribe);
+  assert.equal((await other.next((m) => m.t === 'notify')).mode, 'pings');
+  other.send({ t: 'push.unsubscribe', endpoint: subscribe.endpoint });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.ok(![a, b, other].some((c) => c.inbox.some((m) => m.t === 'notify')), 'nothing more, to anyone');
+  other.ws.close();
+});
+
+await test("signing a device out ends its browser's pushes and closes its other tabs: Sign out, someone else's hand on it, a new password", async () => {
+  const name = `Pushed ${RUN}`;
+  const first = await new Client(name).open();
+  await first.hello();
+  let password = TEST_PASSWORD;
+  /** A browser signed in with name + password, with pushes on and Yap open in two tabs. */
+  const browser = async () => {
+    const tab = await new Client(name).open();
+    tab.send({ t: 'hello', v: 1, login: { name, pin: password }, client: 'web' });
+    const { token } = await tab.next((m) => m.t === 'ready');
+    const tab2 = await new Client(name).open();
+    tab2.send({ t: 'hello', v: 1, token, client: 'web' });
+    await tab2.next((m) => m.t === 'ready');
+    const ua = crypto.createECDH('prime256v1');
+    ua.generateKeys();
+    const endpoint = `http://127.0.0.1:${PUSH_PORT}/push/${rid()}`;
+    tab.send({ t: 'push.subscribe', endpoint, keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(crypto.randomBytes(16)) }, on: true });
+    await tab.next((m) => m.t === 'notify');
+    const codes = [0, 0]; // what each tab was closed with
+    [tab, tab2].forEach((c, i) => c.ws.addEventListener('close', (e) => { codes[i] = e.code; }, { once: true }));
+    const closed = async () => {
+      for (let i = 0; i < 20 && codes.includes(0); i++) await new Promise((r) => setTimeout(r, 100));
+      return codes;
+    };
+    return { tab, token, closed, pushes: () => webPushes.filter((p) => endpoint.endsWith(p.path)).length };
+  };
+  let n = 0;
+  /** Mention them: how many pushes each of these browsers got for it. (Signing in alerts the others too: those don't count.) */
+  const mention = async (...browsers) => {
+    await new Promise((r) => setTimeout(r, 500));
+    const before = browsers.map((x) => x.pushes());
+    a.send({ t: 'send', channelId: 'general', body: `@${name} hello ${++n}`, nonce: `po${n}` });
+    await a.next((m) => m.t === 'message' && m.nonce === `po${n}`);
+    await new Promise((r) => setTimeout(r, 900));
+    return browsers.map((x, i) => x.pushes() - before[i]);
+  };
+  const kept = await browser(); // stays signed in until the new password
+  const signedOut = await browser();
+  const revoked = await browser();
+  assert.deepEqual(await mention(kept, signedOut, revoked), [1, 1, 1], 'all three browsers get the first one');
+  signedOut.tab.send({ t: 'account.signout' });
+  assert.deepEqual(await signedOut.closed(), [4001, 4001], 'Sign out closes both of its tabs');
+  first.send({ t: 'account.devices' });
+  const { devices } = await first.next((m) => m.t === 'devices');
+  const id = crypto.createHash('sha256').update(revoked.token).digest('hex').slice(0, 16);
+  assert.ok(devices.some((d) => d.id === id));
+  first.send({ t: 'account.revoke', id });
+  assert.deepEqual(await revoked.closed(), [4001, 4001], 'signed out from another device');
+  assert.deepEqual(await mention(kept, signedOut, revoked), [1, 0, 0], 'only the browser still signed in gets the next one');
+  password = 'marble-canyon-otter-64';
+  first.send({ t: 'account.pin', pin: password, current: TEST_PASSWORD });
+  await first.next((m) => m.t === 'account');
+  assert.deepEqual(await kept.closed(), [4001, 4001]);
+  assert.deepEqual(await mention(kept), [0], 'a new password ends the rest');
+  first.close();
+});
+
+await test('pushes turned off stay off after that browser is signed out from elsewhere and signs in again', async () => {
+  const name = `Quiet ${RUN}`;
+  const first = await new Client(name).open();
+  await first.hello();
+  const ua = crypto.createECDH('prime256v1');
+  ua.generateKeys();
+  const subscribe = { t: 'push.subscribe', endpoint: `http://127.0.0.1:${PUSH_PORT}/push/${rid()}`, keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(crypto.randomBytes(16)) } };
+  /** What your push mode is after sending this. */
+  const mode = async (who, message) => {
+    who.send(message);
+    return (await who.next((m) => m.t === 'notify')).mode;
+  };
+  const browser = async (pin) => {
+    const tab = await new Client(name).open();
+    tab.send({ t: 'hello', v: 1, login: { name, pin }, client: 'web' });
+    await tab.next((m) => m.t === 'ready');
+    return tab;
+  };
+  const before = await browser(TEST_PASSWORD);
+  assert.equal(await mode(before, { ...subscribe, on: true }), 'pings');
+  assert.equal(await mode(before, { t: 'notify.settings', mode: 'off' }), 'off');
+  assert.equal(await mode(before, subscribe), 'off');
+  const cut = new Promise((r) => before.ws.addEventListener('close', (e) => r(e.code), { once: true }));
+  first.send({ t: 'account.pin', pin: 'marble-canyon-otter-64', current: TEST_PASSWORD });
+  await first.next((m) => m.t === 'account');
+  assert.equal(await cut, 4001, 'the new password signs that browser out');
+  const after = await browser('marble-canyon-otter-64');
+  assert.equal(await mode(after, subscribe), 'off', 'the page sends the subscription it still has, and Off stays off');
+  assert.equal(await mode(after, { ...subscribe, on: true }), 'pings', 'the switch still turns them on');
+  after.close();
+  first.close();
 });
 
 await test('someone starts waiting: the owner and mods get a push (ntfy and browser) saying who invited them; members and quiet hours get none', async () => {
@@ -1684,8 +1890,81 @@ await test('search: words, from:, has:, one channel or everywhere; encrypted not
   assert.equal((await a.next((m) => m.t === 'search.results')).messages.length, 2);
   a.send({ t: 'search', q: '100%_' });
   assert.ok(Array.isArray((await a.next((m) => m.t === 'search.results')).messages), 'LIKE wildcards are escaped');
+  // Letters beyond A to Z in any case too (SQLite's own lower() only knows those), and a phrase stays together.
+  a.send({ t: 'send', channelId: 'general', body: `École ${tag} ПРИВЕТ всем`, nonce: 's4' });
+  const accented = (await a.next((m) => m.t === 'message' && m.nonce === 's4')).message;
+  for (const q of [`${tag} École`, `${tag} école`, `${tag} "привет ВСЕМ"`]) {
+    await new Promise((r) => setTimeout(r, 2100));
+    a.send({ t: 'search', q });
+    assert.deepEqual((await a.next((m) => m.t === 'search.results')).messages.map((m) => m.id), [accented.id], q);
+  }
+  await new Promise((r) => setTimeout(r, 2100));
+  // The database refuses a pattern over 50 bytes, and more than 100 things to match on at once.
+  const link = `https://example.com/${tag}/a-long-path_with-100%25-of-it/and-then-some-more`;
+  a.send({ t: 'send', channelId: 'general', body: `see ${link} for the plan ψ ω ξ φ`, nonce: 'srlong' });
+  const long = (await a.next((m) => m.t === 'message' && m.nonce === 'srlong')).message;
+  a.send({ t: 'send', channelId: 'general', body: `see ${link.slice(0, -4)}less for the plan ψ ω ξ φ`, nonce: 'srlong2' });
+  await a.next((m) => m.t === 'message' && m.nonce === 'srlong2');
+  const letters = `${tag} ${Array.from({ length: 90 }, (_, i) => 'ψωξφ'[i % 4]).join(' ')}`; // (letters no random tag has)
+  for (const [q, n] of [[link, 1], [`"see ${link} for the plan"`, 1], [`"see ${link} for`, 1], [`"${link} for a plan"`, 0], [letters, 2]]) {
+    await new Promise((r) => setTimeout(r, 2100));
+    a.send({ t: 'search', q });
+    const got = await a.next((m) => m.t === 'search.results' || (m.t === 'error' && m.re === 'search'));
+    assert.equal(got.messages?.length, n, `${q}: ${JSON.stringify(got.code ?? got.message ?? got.messages?.length)}`);
+    if (n === 1) assert.equal(got.messages[0].id, long.id, q);
+  }
+  a.send({ t: 'search', q: `${tag} ÀÀÀÀÀ` });
+  assert.equal((await a.next((m) => m.t === 'search.results')).messages.length, 0, 'an accented letter is not just any letter');
+  await new Promise((r) => setTimeout(r, 2100));
   a.send({ t: 'search', q: tag, channelId: `p_${b.uid}` });
   assert.equal((await a.next((m) => m.t === 'error' && m.re === 'search')).code, 'no_channel');
+});
+
+await test('search: letters beyond A–Z, typed exactly or in the other case; long phrases; still only what you may see', async () => {
+  const say = async (who, channelId, body) => {
+    const nonce = crypto.randomUUID();
+    who.send({ t: 'send', channelId, body, nonce });
+    return (await who.next((m) => m.t === 'message' && m.nonce === nonce)).message.id;
+  };
+  /** The ids found (searching faster than the server allows just waits). */
+  const find = async (who, q) => {
+    for (;;) {
+      who.send({ t: 'search', q });
+      const res = await who.next((m) => (m.t === 'search.results' && m.q === q) || (m.t === 'error' && m.re === 'search'));
+      if (res.t === 'search.results') return res.messages.map((m) => m.id);
+      assert.equal(res.code, 'slow_down', `${q}: ${res.message}`);
+      await new Promise((r) => setTimeout(r, 2100));
+    }
+  };
+  const t = `yak${RUN}`;
+  const elodie = await say(a, 'general', `${t} Élodie est là, à ÉVRY`);
+  const privet = await say(a, 'general', `${t} Привет, МИР! Съешь же ещё этих мягких французских булок, да выпей чаю`);
+  const sofos = await say(b, 'general', `${t} ΣΟΦΟΣ und ein Fuß in İstanbul, 100%_é`);
+  const secret = await say(a, `p_${a.uid}`, `${t} Élodie, Привет: private`);
+  for (const [q, ...ids] of [
+    ['Élodie', secret, elodie],
+    ['élodie', secret, elodie],
+    ['ÉLODIE évry', elodie],
+    ['Привет', secret, privet],
+    ['ПРИВЕТ мир', privet],
+    ['"мягких французских булок, да выпей чаю"', privet],
+    ['съешь ещё этих мягких французских булок выпей чаю', privet],
+    ['ΣΟΦΟΣ', sofos],
+    ['σοφος', sofos],
+    ['İstanbul fuß', sofos],
+    ['"in İstanbul"', sofos],
+    ['%_é', sofos],
+    ['é%'],
+    ['Elodie'],
+  ]) assert.deepEqual(await find(a, `${t} ${q}`), ids, q);
+  assert.deepEqual(await find(b, `${t} Élodie`), [elodie], 'never someone else’s Personal space');
+  assert.deepEqual(await find(b, `${t} привет`), [privet]);
+  // A query made to be awkward still gets an answer: every letter different, or a quote in it.
+  for (const q of ["'); é --", 'абвгдеёжзийклмнопрстуфхцчшщъыьэюя', Array.from({ length: 190 }, (_, i) => String.fromCodePoint(0x100 + i)).join('')]) assert.deepEqual(await find(b, q), [], q);
+  // Longer than what's looked for (200 characters): found, and answered with the search as it was asked.
+  const link = `https://example.com/${t}/${'long-road-'.repeat(25)}end`;
+  const long = await say(a, 'general', link);
+  assert.deepEqual(await find(b, link), [long]);
 });
 
 await test('pins: pin/unpin reaches everyone, the list shows them, history carries pinnedAt, deleting unpins', async () => {
@@ -1901,9 +2180,12 @@ await test('your devices: a new sign-in alerts your other devices; list, sign on
   const other = devices.find((d) => !d.current);
   assert.equal(other.id, alert.device.id);
   const closed = new Promise((r) => second.ws.addEventListener('close', (e) => r(e.code), { once: true }));
+  second.send({ t: 'voice.join', channelId: 'gaming', resume: true });
+  await first.next((m) => m.t === 'voice' && m.sid === second.ready.sid && m.channelId === 'gaming');
   first.send({ t: 'account.revoke', id: other.id });
   assert.equal((await first.next((m) => m.t === 'devices')).devices.length, 1);
   assert.equal(await closed, 4001, 'its socket is closed');
+  assert.equal('lost' in (await first.next((m) => m.t === 'voice' && m.sid === second.ready.sid && m.channelId === null)), false, 'and it left the call for good');
   first.send({ t: 'account.revoke', id: devices.find((d) => d.current).id });
   assert.equal((await first.next((m) => m.t === 'error' && m.re === 'account.revoke')).code, 'no_device', 'not this device (that is Sign out)');
   const third = await login();
@@ -2440,6 +2722,12 @@ if (ADMIN) {
     const dupMsg = (await dup.next((m) => m.t === 'message' && m.nonce === 'd1')).message;
     const dupEmoji = (await (await upload(png(), `dup_${rid()}`, dup.ready.sid, KEY, 'image/png', dup.ready.uploadToken)).json()).emoji;
 
+    const slot = Math.floor(Date.now() / 1_800_000);
+    for (const [who, slots] of [[real, [slot + 2, slot + 3]], [dup, [slot + 3, slot + 9]]]) {
+      who.send({ t: 'when.set', slots });
+      await who.next((m) => m.t === 'when' && m.uid === who.uid);
+    }
+
     const merged = await (await fetch(`${BASE}/api/admin/merge-users?from=${dup.uid}&into=${real.uid}`, { method: 'POST', ...auth })).json();
     assert.equal(merged.ok, true, JSON.stringify(merged));
     await new Promise((r) => setTimeout(r, 300)); // everyone got bounced to reconnect
@@ -2454,16 +2742,41 @@ if (ADMIN) {
     again.send({ t: 'history', channelId: 'general', limit: 10 });
     const h = await again.next((m) => m.t === 'history');
     assert.equal(h.messages.find((m) => m.id === dupMsg.id).uid, real.uid, "duplicate's messages now read as the real account");
+    const free = async () => {
+      again.send({ t: 'when.get' });
+      return (await again.next((m) => m.t === 'when.all')).people.filter((p) => p.uid === real.uid || p.uid === dup.uid);
+    };
+    assert.deepEqual(await free(), [{ uid: real.uid, slots: [slot + 2, slot + 3, slot + 9] }], "one person in When's good, with both accounts' times");
+    again.send({ t: 'when.set', slots: [] });
+    await again.next((m) => m.t === 'when' && m.uid === real.uid);
+    assert.deepEqual(await free(), [], 'clearing clears both');
     again.send({ t: 'delete', id: dupMsg.id });
     assert.equal((await again.next((m) => m.t === 'deleted')).id, dupMsg.id, 'and the real account can delete them');
+
+    // The merged account's devices are the real one's: listed, and signed out with the rest.
+    const dup2 = await new Client(`Dup ${RUN}`);
+    dup2.token = dup.token;
+    const here = new Client(`Real ${RUN}`);
+    here.token = real.token;
+    await here.open();
+    await here.hello();
+    here.send({ t: 'account.devices' });
+    assert.equal((await here.next((m) => m.t === 'devices')).devices.length, 2, 'both devices are listed');
+    const cut = new Promise((r) => again.ws.addEventListener('close', (e) => r(e.code), { once: true }));
+    here.send({ t: 'account.signoutOthers' });
+    assert.equal((await here.next((m) => m.t === 'devices')).devices.length, 1);
+    assert.equal(await cut, 4001, "the merged account's device is signed out");
+    await dup2.open();
+    dup2.send({ t: 'hello', v: 1, token: dup.token, client: 'test' });
+    assert.equal((await dup2.next((m) => m.t === 'error')).code, 'bad_token', 'for good');
+    here.close();
 
     const un = await (await fetch(`${BASE}/api/admin/unmerge-user?alias=${dup.uid}`, { method: 'POST', ...auth })).json();
     assert.equal(un.ok, true);
     await new Promise((r) => setTimeout(r, 300));
-    const back = new Client(`Dup ${RUN}`);
-    back.token = dup.token;
-    await back.open();
-    assert.equal((await back.hello()).uid, dup.uid, 'unmerged: own id again');
+    const back = await new Client(`Dup ${RUN}`).open();
+    back.send({ t: 'hello', v: 1, login: { name: `Dup ${RUN}`, pin: TEST_PASSWORD }, client: 'test' });
+    assert.equal((await back.next((m) => m.t === 'ready')).uid, dup.uid, 'unmerged: own id again');
     back.close();
   });
 }
@@ -2536,6 +2849,8 @@ await test('polls: 2–10 distinct options, one vote each (change / take back), 
   assert.deepEqual(await votes(), [[], [], [A.uid]], 'null takes it back');
   A.send({ t: 'poll.vote', id: poll.id, option: 7 });
   assert.equal(await sendErr(A, 'poll.vote'), 'bad_poll');
+  A.send({ t: 'edit', id: poll.id, body: 'x'.repeat(301) });
+  assert.equal(await sendErr(A, 'edit'), 'bad_poll', 'an edited question keeps the limit');
   B.send({ t: 'history', channelId: 'general', limit: 5 });
   assert.deepEqual((await B.next((m) => m.t === 'history')).messages.find((m) => m.id === poll.id).poll.votes, [[], [], [A.uid]]);
   A.send({ t: 'delete', id: poll.id });

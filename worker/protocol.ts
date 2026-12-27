@@ -404,8 +404,8 @@ export type ClientMessage =
   | { t: 'hang.set'; at: number; title: string; channelId?: string | null }
   | { t: 'hang.cancel'; id: string }
   | { t: 'delete'; id: string; blobs?: string[] }
-  /** Edit your own message (text only; a GIF stays). */
-  | { t: 'edit'; id: string; body: string }
+  /** Edit your own message (text only; a GIF stays). `was` = the `editedAt` it replaces (0: never edited): safe to repeat. */
+  | { t: 'edit'; id: string; body: string; was?: number }
   /** Personal invite links: make one (the key comes back once), list them, revoke one. */
   | { t: 'invite.create'; label: string }
   | { t: 'invite.list' }
@@ -423,8 +423,8 @@ export type ClientMessage =
   /** OBS links: a listen-only device token for a Browser Source / turn all of yours off. */
   | { t: 'obs.create' }
   | { t: 'obs.revoke' }
-  /** Browser pushes (Web Push): this browser's subscription, or forget it. */
-  | { t: 'push.subscribe'; endpoint: string; keys: { p256dh: string; auth: string } }
+  /** Browser pushes (Web Push): this browser's subscription (`on`: its person just switched them on), or forget it. */
+  | { t: 'push.subscribe'; endpoint: string; keys: { p256dh: string; auth: string }; on?: boolean }
   | { t: 'push.unsubscribe'; endpoint: string }
   /** A one-time sign-in pass (5 min) for a new home-screen app or device: hello with it as `token`. */
   | { t: 'device.handoff' }
@@ -597,7 +597,8 @@ export type ServerMessage =
   | { t: 'reaction'; messageId: string; channelId: string; emoji: string; uid: string; on: boolean }
   | { t: 'space.pos'; sid: string; x: number; y: number; d: number }
   | { t: 'space.emote'; sid: string; e: string }
-  | { t: 'error'; code: string; message: string; re?: string }
+  /** `id`: the message an `edit` was for. */
+  | { t: 'error'; code: string; message: string; re?: string; id?: string }
   | { t: 'history'; channelId: string; messages: Message[]; hasMore: boolean }
   | { t: 'message'; message: Message; nonce?: string }
   | { t: 'deleted'; id: string; channelId: string }

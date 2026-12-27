@@ -97,10 +97,61 @@ export const keyProtocols = (key = settings.key) => (/^[A-Za-z0-9_-]+$/.test(key
 export const socketUrl = (key = settings.key) =>
   `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws${!key || keyProtocols(key).length > 1 ? '' : `?key=${encodeURIComponent(key)}`}`;
 
-export function save(patch = {}) {
-  Object.assign(settings, patch);
+/** Settings that hold one value per person or channel: two windows can each change a different one. */
+const MAPS = ['lastRead', 'volumes', 'screenVolumes'];
+
+/** What's stored right now (another Yap window may have changed it), or null: nothing, or unreadable. */
+function stored() {
   try {
-    localStorage.setItem(KEY, JSON.stringify(settings));
+    const now = JSON.parse(localStorage.getItem(KEY));
+    return now && typeof now === 'object' ? now : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Two copies of the read marks: the furthest in each channel. */
+function furthest(a = {}, b = {}) {
+  const out = { ...a };
+  for (const [id, ts] of Object.entries(b)) out[id] = Math.max(out[id] ?? 0, ts);
+  return out;
+}
+
+/**
+ * Change settings and keep them. Only what changed goes over what's stored: a second window (a tab,
+ * the installed app) has a copy of its own from when it opened, and writing all of it put back
+ * the read marks, theme or push-to-talk key changed in the first one.
+ */
+export function save(patch) {
+  const now = stored();
+  const next = { ...now, ...patch };
+  for (const map of MAPS) {
+    if (!now?.[map] || !patch[map]) continue;
+    const changed = Object.entries(patch[map]).filter(([id, value]) => settings[map]?.[id] !== value);
+    next[map] = map === 'lastRead' ? furthest(now[map], patch[map]) : { ...now[map], ...Object.fromEntries(changed) };
+  }
+  Object.assign(settings, patch);
+  keep(now ? next : settings);
+}
+
+function keep(all) {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(all));
   } catch {}
 }
-save();
+keep(settings);
+
+/** The device token saved in this browser, by whichever window signed in last ('' = signed out). */
+export const savedToken = () => stored()?.token ?? '';
+
+/** Another Yap window saved: `onRead` runs if it had read further than this one knew. */
+export function onReadElsewhere(onRead) {
+  addEventListener('storage', (e) => {
+    if (e.key !== KEY) return;
+    const lastRead = furthest(settings.lastRead, stored()?.lastRead);
+    const channels = Object.keys(lastRead).filter((id) => lastRead[id] !== settings.lastRead[id]);
+    if (!channels.length) return;
+    settings.lastRead = lastRead;
+    onRead(channels);
+  });
+}

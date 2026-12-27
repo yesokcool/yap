@@ -3,7 +3,7 @@
 // use (voice.js, draw.js, space.js, watch.js…) are next to this file.
 
 import { Connection } from './conn.js';
-import { settings, save, api, keyProtocols, socketUrl } from './settings.js';
+import { settings, save, onReadElsewhere, api, keyProtocols, socketUrl } from './settings.js';
 import { sounds, playChime, makeClip } from './sounds.js';
 import { icon, hydrateIcons } from './icons.js';
 import { esc } from './format.js';
@@ -12,22 +12,22 @@ import { loadConfig } from './config.js';
 import { confirmSheet, bindConfirmSheet } from './sheet.js';
 import { forgetKey } from './vault.js';
 import { $, TYPING_MS, coarsePointer, conn, findMessage, firstTextChannel, isMod, noHover, setConn, state } from './app/state.js';
-import { closePopover, copyByHand, hideGate, openedBy, showGate, toast } from './app/ui.js';
+import { closePopover, copyByHand, hideGate, openedBy, showGate, tell, toast } from './app/ui.js';
 import { applyTheme } from './app/look.js';
 import { postSound } from './app/uploads.js';
 import { bindUpdates, onBuild, reloadForUpdate, restoreAfterUpdate } from './app/updates.js';
-import { syncBrowserPush } from './app/push.js';
+import { disableBrowserPush, pushesAnswered, syncBrowserPush } from './app/push.js';
 import { LINKABLE, boardCursors, drawBoard, hasBoard, hereLink, setView, spaceWorld, watchParty, whenPlanner } from './app/places.js';
-import { adoptResumed, bindShareDialog, onVoiceRowWheel, setVolumeFor, changeScreenShare, deferLeaveChime, dismissRejoin, dropGhost, holdGhost, joinVoice, leaveVoice, onSound, onVoice, openVoiceMore, rejoinVoice, renderSharePanel, renderVoicePanel, stopWatchingScreen, toggleDeafen, toggleMute, toggleScreenShare, voice, watchScreen } from './app/voice-ui.js';
+import { adoptResumed, bindShareDialog, onVoiceRowWheel, setVolumeFor, changeScreenShare, deferLeaveChime, dismissRejoin, dropGhost, holdGhost, inTouch, joinVoice, leaveVoice, onSound, onVoice, openVoiceMore, rejoinVoice, renderSharePanel, renderVoicePanel, stopWatchingScreen, toggleDeafen, toggleMute, toggleScreenShare, voice, watchScreen } from './app/voice-ui.js';
 import { bindChannelDialog, bindLinkDialog, openChannelDialog, openLinkDialog, renderChannels, renderConn, renderHeader, renderLinks, renderRequests, renderUserPanel, showVersion, startMinecraft } from './app/sidebar.js';
 import { renderJumpPill, renderMessages, renderNewPill, renderTyping, tapMessage } from './app/messages.js';
-import { addLocalNote, isQuietNow, jumpTo, loadLatest, loadOlder, markRead, onDeleted, onHistory, onMessage, onPing, onSendError, onSendsLost, openAndJump, openChannel, queueSend, reading, rememberSince, sendOutbox, updateTitle, welcomeIn } from './app/chat.js';
+import { addLocalNote, isQuietNow, isUnread, jumpTo, loadLatest, loadOlder, markRead, onDeleted, onEditError, onEdited, onHistory, onMessage, onPing, onSendError, onSendsLost, openAndJump, openChannel, queueSend, reading, rememberSince, resendEdits, sendOutbox, stillWaiting, updateTitle, welcomeIn } from './app/chat.js';
 import { askDelete, bindComposer, cancelEdit, cancelReply, clearStaged, deleteMessage, emojiPicker, gifPicker, openReactPicker, reactPicker, renderStaged, saveToPersonal, shrinkStaged, startEdit, startReply, toggleEmojis, toggleGifs } from './app/composer.js';
 import { openMemberMenu, openPeople, renderMembers } from './app/people.js';
 import { addToHomeScreen, bindPinDialog, bindWelcome, isStandalone, onHelloError, passwordLater, renderAccountBars, renderDevices, renderHomeBar, showPinDialog, showWelcome, startOver, toggleReveal } from './app/account.js';
 import { askUnlock, bindVaultDialog, forgetSealedImages, showVaultDialog, syncVault } from './app/personal.js';
-import { bindSearch, onSearchResults, openSearch, openSwitcher, renderResultList, runSearch } from './app/search.js';
-import { doodlePad, markAllRead, onUnreadCounts, openCatchup, openDoodle, openPicture, openShelf, openSoundboard, renderHangs, renderShelf, requestUnreadCounts, sendQuiet, setAway, soundboard, viewDoodle } from './app/extras.js';
+import { bindSearch, onSearchError, onSearchResults, openSearch, openSwitcher, renderResultList, runSearch, searchAgain } from './app/search.js';
+import { doodlePad, markAllRead, onUnreadCounts, openCatchup, openDoodle, openPicture, openShelf, openSoundboard, onUnreadCountsError, renderHangs, renderShelf, requestUnreadCounts, sendQuiet, setAway, soundboard, viewDoodle } from './app/extras.js';
 import { bindCallReport, callNote, callSettingsChanged, copyCallReport } from './app/call-report-ui.js';
 import { HIGH_BITRATE, bindKey, bindSettings, bindingKey, clearPushToMute, copyInvite, copyMainLink, hearYourself, onMainKey, openSettings, renderAvatarSettings, renderAwaySettings, renderChimeSettings, renderInvites, renderModLog, renderNotifySettings, renderObsLink, renderStorage, showingAll, startMicTest } from './app/settings-ui.js';
 
@@ -93,6 +93,7 @@ export function start() {
   // The key rides in the WebSocket subprotocol (not the URL), unless it has odd characters.
   setConn(new Connection(socketUrl(), keyProtocols()));
   conn.addEventListener('open', sendHello);
+  conn.addEventListener('heard', inTouch);
   conn.addEventListener('message', (e) => handle(e.detail));
   conn.addEventListener('close', onDisconnect);
   conn.connect();
@@ -100,6 +101,13 @@ export function start() {
   // connection for a while in case we're only reconnecting.
   addEventListener('pagehide', () => {
     if (state.voiceChannel) conn?.send({ t: 'voice.leave' });
+  });
+  // Something you wrote hasn't gone out yet: the browser asks before the tab closes and loses it.
+  // (Signed out or turned away, it never will: nothing to ask.)
+  addEventListener('beforeunload', (e) => {
+    if (!settings.token || conn?.stopped || !stillWaiting()) return;
+    e.preventDefault();
+    e.returnValue = true; // (older browsers)
   });
 }
 
@@ -142,6 +150,11 @@ function readInviteFromUrl() {
   // Already signed in here: keep the pass in case this device's token turns
   // out to be signed out (then it signs us back in instead of asking).
   else if (handoff) state.spareHandoff = { pass: handoff, ask };
+  // (Or it signed in over someone else's page, which then started clean: ask now.)
+  try {
+    state.linkSignIn ??= JSON.parse(sessionStorage.getItem(LINK_KEY) || 'null');
+    sessionStorage.removeItem(LINK_KEY);
+  } catch {}
   const name = hash.get('name');
   if (name && !settings.name) save({ name });
   const place = hash.get('place');
@@ -308,6 +321,7 @@ function handle(msg) {
         delete m.gif;
         delete m.image;
       }
+      onEdited(msg);
       if (msg.channelId === settings.channel) renderMessages();
       return;
     }
@@ -320,7 +334,11 @@ function handle(msg) {
     }
     case 'user':
       if (['owner', 'mod', 'member'].includes(msg.user.role ?? 'member')) state.users.set(msg.user.id, msg.user);
-      else state.users.delete(msg.user.id); // banned / still waiting
+      else {
+        state.users.delete(msg.user.id); // banned / still waiting
+        // Banned while their connection was down: they aren't coming back to the call we're keeping for them.
+        for (const sid of [...state.ghosts.keys()]) if (state.sessions.get(sid)?.uid === msg.user.id) dropGhost(sid);
+      }
       if (msg.user.id === settings.uid && $('settings-dialog').open) {
         renderAvatarSettings();
         renderAwaySettings();
@@ -390,6 +408,7 @@ function handle(msg) {
       return boardCursors?.update(msg.sid, msg.a);
     case 'notify':
       state.notify = { mode: msg.mode, topic: msg.topic, quiet: msg.quiet ?? null };
+      pushesAnswered();
       return renderNotifySettings();
     case 'ping': return onPing(msg);
     case 'draw.state': return drawBoard?.onState(msg);
@@ -495,11 +514,15 @@ function handle(msg) {
     case 'error':
       if (msg.code === 'banned' || msg.code === 'denied') {
         conn.stop(); // don't knock on the door forever
+        leaveVoice('removed from the server'); // (audio goes straight between people: it would go on without the server)
         return showGate(msg.code === 'banned' ? "You can't join this server" : 'Not let in', msg.message);
       }
       if (msg.code === 'pending') return;
       if (msg.re === 'hello') return onHelloError(msg);
       if (msg.re === 'send') return onSendError(msg);
+      if (msg.re === 'edit') return onEditError(msg);
+      if (msg.re === 'search') return onSearchError(msg);
+      if (msg.re === 'unread.counts') return onUnreadCountsError(msg);
       if (msg.re === 'invite.resetMain') state.resettingMain = false;
       if (msg.re === 'channel.create') state.awaitingChannel = null;
       if (msg.re === 'account.pin') {
@@ -512,7 +535,34 @@ function handle(msg) {
   }
 }
 
+/**
+ * This page was someone else's until this sign-in (made here, or in another tab of this browser:
+ * account.js › onHelloError). What they wrote and hadn't sent, their drafts, their unlocked notes
+ * and their call are still in it, and would go on under the new name. An account merged into
+ * another gets a new uid too, but on the same sign-in: that's still them.
+ */
+function anotherPerson(msg) {
+  const { uid, token } = state.owner;
+  if (!uid || msg.uid === uid || settings.token === token) return false;
+  return Boolean(state.users.size || state.outbox.length || state.sendingPictures || state.staged || state.drafts.size || $('input').value.trim());
+}
+
+/** The link sign-in question (confirmLinkSignIn) waits here while the page starts clean. */
+const LINK_KEY = 'yap.linkSignIn';
+
+/** Load the page again for the person who just signed in, with nothing of the last one's in it. */
+function startClean(msg) {
+  save({ uid: msg.uid, ...(msg.token ? { token: msg.token } : {}) });
+  try {
+    if (state.linkSignIn) sessionStorage.setItem(LINK_KEY, JSON.stringify(state.linkSignIn));
+  } catch {}
+  dismissRejoin(); // (their call)
+  conn.stop(); // (nor does the browser ask about what was still waiting)
+  location.reload();
+}
+
 function onReady(msg) {
+  if (anotherPerson(msg)) return startClean(msg);
   const admitted = state.status === 'waiting'; // let in just now
   hideGate();
   document.documentElement.classList.remove('signed-out');
@@ -541,6 +591,7 @@ function onReady(msg) {
   }
   // Merged accounts: the server answers with the canonical id; keep it.
   if (msg.uid && msg.uid !== settings.uid) save({ uid: msg.uid });
+  state.owner = { uid: settings.uid, token: settings.token };
   const me = msg.users.find((u) => u.id === settings.uid);
   if (me && (me.name !== settings.name || me.color !== settings.color)) save({ name: me.name, color: me.color });
   if (state.status === 'offline') callNote('Connected to Yap again');
@@ -598,6 +649,8 @@ function onReady(msg) {
   loadLatest(settings.channel);
   for (const resolve of waiters) resolve();
   sendOutbox(); // what you wrote while offline (or that the old connection never got an answer for)
+  resendEdits();
+  searchAgain();
   if (state.view !== 'chat') {
     conn.send({ t: 'view', view: state.view });
     // The view's own state may have been lost with the old socket.
@@ -609,7 +662,7 @@ function onReady(msg) {
   if (state.voiceWanted) {
     const wanted = state.voiceWanted;
     state.voiceWanted = null;
-    if (state.channels.has(wanted)) joinVoice(wanted);
+    if (state.channels.has(wanted)) joinVoice(wanted, { back: true });
     else {
       endResume();
       voice.stop();
@@ -700,9 +753,13 @@ async function confirmLinkSignIn(name) {
 }
 
 function onDisconnect({ detail } = {}) {
+  // Signed out (from another device, or by a new password): the call isn't one to keep. The same
+  // for a device the server doesn't know any more, below.
+  const wrongKey = detail?.code === 4003 && detail.reason === 'wrong invite key';
+  if (detail?.code === 4001 || wrongKey) leaveVoice('signed out');
   // A wrong key with a token the server doesn't know (signed out meanwhile): nothing gets in
   // until there's a working link. (A ban says so first and stops the connection itself.)
-  if (detail?.code === 4003 && detail.reason === 'wrong invite key' && !conn.stopped) {
+  if (wrongKey && !conn.stopped) {
     conn.stop();
     save({ token: '' });
     showWelcome({ needKey: true, mode: 'login', error: 'This invite link stopped working. Paste the new one, then sign in.' });
@@ -850,10 +907,50 @@ function bindUi() {
     if (reading(settings.channel)) markRead(settings.channel);
     updateTitle();
   });
+  // Read in another Yap window of this browser (a second tab, the installed app): read here too.
+  onReadElsewhere((channels) => {
+    for (const id of channels) if (state.channels.has(id) && !isUnread(state.channels.get(id))) state.mentions.delete(id);
+    renderChannels();
+  });
 
   // Push to talk (while Yap is focused; native clients do it globally).
   const typingTarget = (e) => /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && e.key.length === 1;
+  // macOS sends no keyup for a key let go while ⌘ is down. So with ⌘ in play a held key counts as
+  // let go (never a mic open on a key nobody holds), and opens again when it repeats without ⌘:
+  // then it was held all along. Shift, Control, Option and ⌘ itself do get their keyup, and every
+  // key event says whether they're down: should that keyup get lost, the next key closes the mic.
+  let pttCut = false; // let go of to be safe; the key may still be down
+  let pttFlagged = false; // the key is a modifier, and its own press said so (not on a keyboard set up differently)
+  const FLAGS = { Meta: 'metaKey', OS: 'metaKey', Shift: 'shiftKey', Control: 'ctrlKey', Alt: 'altKey' };
+  const modifierOf = (code) => /^(Meta|OS|Shift|Control|Alt)(Left|Right)$/.exec(code)?.[1];
+  const isMeta = (code) => FLAGS[modifierOf(code)] === 'metaKey';
+  /** Is this modifier down, as far as the event knows? (Windows says Control and Alt are up while AltGr is down.) */
+  const flagged = (e, mod) => e[FLAGS[mod]] !== false || (/Control|Alt/.test(mod) && e.getModifierState('AltGraph'));
+  const pttLost = (e) => {
+    const key = settings.pttKey;
+    if (!voice.pttHeld || e.code === key) return;
+    const withMeta = e.metaKey || isMeta(e.code);
+    const mod = modifierOf(key);
+    if (mod && flagged(e, mod)) return;
+    // (Its twin on the other side being let go isn't trusted to say so.)
+    if (!withMeta && (!mod || !pttFlagged || modifierOf(e.code) === mod)) return;
+    voice.setPtt(false);
+    pttCut = true;
+  };
+  const pttPressed = (e) => {
+    const mod = modifierOf(e.code);
+    const unsure = e.metaKey && !mod; // (a modifier's own keyup always comes, ⌘ or not)
+    if (e.repeat) {
+      if (pttCut && !unsure) voice.setPtt(true, { again: true });
+    } else {
+      pttFlagged = Boolean(mod) && flagged(e, mod);
+      if (!unsure) voice.setPtt(true);
+      else if (voice.pttLatched) voice.releasePtt(); // (it still ends a double-tap)
+    }
+    if (!e.repeat || !unsure) pttCut = false;
+  };
   addEventListener('keydown', (e) => {
+    pttLost(e);
     if (e.key === 'Escape') {
       // Floating panels close (the doodle pad and soundboard too), and the keyboard goes back
       // to what opened them (the message box for the GIF and emoji pickers), not to the page.
@@ -869,16 +966,21 @@ function bindUi() {
         (back?.isConnected ? back : $('input')).focus();
       }
     }
-    if (settings.mode === 'ptt' && e.code === settings.pttKey && !e.repeat && !typingTarget(e) && !bindingKey) voice.setPtt(true);
+    if (settings.mode === 'ptt' && e.code === settings.pttKey && !typingTarget(e) && !bindingKey) pttPressed(e);
     // Push-to-mute ("cough button"): muted while held, whatever the mode.
     if (settings.pushToMuteKey && e.code === settings.pushToMuteKey && !e.repeat && !typingTarget(e) && !bindingKey) voice.setPushToMute(true);
   });
   addEventListener('keyup', (e) => {
-    if (e.code === settings.pttKey) voice.setPtt(false);
+    pttLost(e);
+    if (e.code === settings.pttKey) {
+      voice.setPtt(false);
+      pttCut = false;
+    }
     if (e.code === settings.pushToMuteKey) voice.setPushToMute(false);
   });
   addEventListener('blur', () => {
     voice.setPtt(false);
+    pttCut = false;
     voice.setPushToMute(false);
   });
   // Mute and deafen from the keyboard, anywhere in Yap (typing too): Ctrl/⌘+Shift+M and Ctrl/⌘+Shift+D.
@@ -929,12 +1031,12 @@ function onClick(e) {
     case 'doodle-view': return viewDoodle(el);
     case 'doodle-remove':
       closePopover();
-      return conn?.send({ t: 'react', id, emoji: el.dataset.emoji, on: false });
+      return tell({ t: 'react', id, emoji: el.dataset.emoji, on: false });
     case 'poll-vote': {
       const m = findMessage(id);
       const option = Number(el.dataset.option);
       const mine = m?.poll?.votes.findIndex((v) => v.includes(settings.uid));
-      return conn?.send({ t: 'poll.vote', id, option: mine === option ? null : option });
+      return tell({ t: 'poll.vote', id, option: mine === option ? null : option });
     }
     case 'soundboard': return openSoundboard(el);
     case 'shelf': return openShelf();
@@ -976,10 +1078,10 @@ function onClick(e) {
       const hang = state.hangs.get(id);
       if (!hang) return;
       return confirmSheet({ title: `Cancel “${hang.title}”?`, text: 'Everyone sees it’s off.', ok: 'Cancel it', cancel: 'Keep it', danger: true })
-        .then((yes) => yes && conn?.send({ t: 'hang.cancel', id }));
+        .then((yes) => yes && tell({ t: 'hang.cancel', id }));
     }
     case 'away-set': return setAway();
-    case 'away-clear': return conn?.send({ t: 'profile', away: null });
+    case 'away-clear': return tell({ t: 'profile', away: null });
     case 'chime-preview': {
       const chime = $('settings-form').chime.value;
       return playChime(chime, chime.startsWith('s:') ? state.sounds.get(chime.slice(2)) : null, { preview: true });
@@ -1013,7 +1115,7 @@ function onClick(e) {
       const channel = state.channels.get(id);
       if (!channel) return;
       return confirmSheet({ title: `Archive ${channel.name}?`, text: 'It disappears for everyone. Its messages are kept, and the owner can bring it back.', ok: 'Archive', danger: true })
-        .then((yes) => yes && conn?.send({ t: 'channel.archive', channelId: id }));
+        .then((yes) => yes && tell({ t: 'channel.archive', channelId: id }));
     }
     case 'edit-message': return startEdit(id);
     case 'add-link': return openLinkDialog();
@@ -1048,11 +1150,11 @@ function onClick(e) {
       const link = (state.links ?? []).find((l) => l.id === id);
       if (!link) return;
       return confirmSheet({ title: `Remove ${link.name}?`, text: 'It goes from Places for everyone.', ok: 'Remove', danger: true })
-        .then((yes) => yes && conn?.send({ t: 'link.remove', id }));
+        .then((yes) => yes && tell({ t: 'link.remove', id }));
     }
     case 'create-obs':
       if (![...state.channels.values()].some((c) => c.kind === 'voice')) return toast('Make a voice channel first.');
-      return conn?.send({ t: 'obs.create' });
+      return tell({ t: 'obs.create' });
     case 'copy-link': {
       const here = hereLink();
       if (!here) return;
@@ -1066,7 +1168,7 @@ function onClick(e) {
       return el.dataset.list === 'modlog' ? renderModLog() : renderInvites();
     case 'revoke-obs':
       return confirmSheet({ title: 'Turn off your OBS links?', text: 'Every OBS link you made stops working, and anything using them stops playing.', ok: 'Turn off', danger: true })
-        .then((yes) => yes && conn?.send({ t: 'obs.revoke' }));
+        .then((yes) => yes && tell({ t: 'obs.revoke' }));
     case 'reset-main':
       return confirmSheet({
         title: 'Reset main link?',
@@ -1074,20 +1176,18 @@ function onClick(e) {
         ok: 'Reset link',
         danger: true,
       }).then((yes) => {
-        if (!yes) return;
-        state.resettingMain = true; // show the new link when it comes back (`key`)
-        conn?.send({ t: 'invite.resetMain' });
+        if (yes && tell({ t: 'invite.resetMain' })) state.resettingMain = true; // show the new link when it comes back (`key`)
       });
     case 'copy-main-link': return copyMainLink();
     case 'create-invite':
-      return conn?.send({ t: 'invite.create', label: $('invite-label').value.trim() });
+      return tell({ t: 'invite.create', label: $('invite-label').value.trim() });
     case 'copy-made-invite':
       return navigator.clipboard.writeText($('invite-link').value).then(() => toast('Invite link copied.'), () => $('invite-link').select());
     case 'revoke-invite': {
       const invite = (state.invites ?? []).find((i) => i.id === id);
       if (!invite) return;
       return confirmSheet({ title: `Turn off “${invite.label}”?`, text: 'Nobody new can join with this link. People already in stay in.', ok: 'Turn off', danger: true })
-        .then((yes) => yes && conn?.send({ t: 'invite.revoke', id }));
+        .then((yes) => yes && tell({ t: 'invite.revoke', id }));
     }
     case 'cancel-edit': return cancelEdit();
     case 'delete-message':
@@ -1110,15 +1210,14 @@ function onClick(e) {
       if (!$('devices-dialog').open) $('devices-dialog').showModal();
       return conn?.send({ t: 'account.devices' });
     case 'close-devices': return $('devices-dialog').close();
-    case 'revoke-device': return conn?.send({ t: 'account.revoke', id: el.dataset.id });
+    case 'revoke-device': return tell({ t: 'account.revoke', id: el.dataset.id });
     case 'signout-others':
       return confirmSheet({ title: 'Sign out everywhere else?', text: 'Every other device (and your OBS links) is signed out. You stay signed in here.', ok: 'Sign out', danger: true }).then((yes) => {
-        if (!yes) return;
+        if (!yes || !tell({ t: 'account.signoutOthers' })) return;
         state.signinAlert = null;
         renderAccountBars();
         if (!$('devices-dialog').open) $('devices-dialog').showModal();
         toast('Signed out everywhere else. If it wasn’t you, change your password now.');
-        conn?.send({ t: 'account.signoutOthers' });
       });
     case 'dismiss-signin':
       state.signinAlert = null;
@@ -1148,7 +1247,7 @@ function onClick(e) {
       return stopWatchingScreen();
     case 'pin-message': {
       const m = findMessage(id) ?? state.pinnedLoose.get(id);
-      if (m) conn?.send({ t: 'pin', id, on: !m.pinnedAt });
+      if (m) tell({ t: 'pin', id, on: !m.pinnedAt });
       return;
     }
     case 'search': return openSearch();
@@ -1179,7 +1278,7 @@ function onClick(e) {
     case 'react-toggle': {
       const h = state.history.get(settings.channel);
       const r = h?.messages.find((x) => x.id === id)?.reactions?.find((x) => x.emoji === el.dataset.emoji);
-      return conn?.send({ t: 'react', id, emoji: el.dataset.emoji, on: !r?.uids.includes(settings.uid) });
+      return tell({ t: 'react', id, emoji: el.dataset.emoji, on: !r?.uids.includes(settings.uid) });
     }
     case 'ping':
       return confirmSheet({
@@ -1187,9 +1286,9 @@ function onClick(e) {
         text: 'Everyone with Yap open hears a chime; people with pushes on get a notification.', // (the iPhone/Mac app's words)
         input: { label: 'Add a note (optional)', placeholder: 'hop on!', maxlength: 140 },
         ok: 'Ping',
-      }).then((text) => text !== null && conn?.send({ t: 'ping', text: text.trim() }));
+      }).then((text) => text !== null && tell({ t: 'ping', text: text.trim() }));
     case 'upload-avatar': return $('avatar-file').click();
-    case 'remove-avatar': return conn?.send({ t: 'profile', avatar: null });
+    case 'remove-avatar': return tell({ t: 'profile', avatar: null });
     case 'copy-topic':
       navigator.clipboard.writeText(state.notify?.topic ?? '').then(() => toast('Topic copied.'), () => {});
       return;
@@ -1201,34 +1300,38 @@ function onClick(e) {
         danger: true,
       }).then((yes) => {
         if (!yes) return;
-        conn?.send({ t: 'account.signout' });
-        save({ token: '', name: '', uid: '' });
-        setTimeout(() => location.reload(), 300);
+        // This browser stops getting pushes first (the server drops them too); never waits long for it.
+        const unpushed = Promise.race([disableBrowserPush().catch(() => {}), new Promise((done) => setTimeout(done, 1500))]);
+        unpushed.then(() => {
+          conn?.send({ t: 'account.signout' });
+          save({ token: '', name: '', uid: '' });
+          setTimeout(() => location.reload(), 300);
+        });
       });
     case 'reset-pin': {
       const user = state.users.get(el.dataset.uid);
       closePopover();
       if (!user) return;
       return confirmSheet({ title: `Reset ${user.name}’s password?`, text: `${user.name} gets a temporary password to sign in with, and their current one stops working.`, ok: 'Reset password', danger: true })
-        .then((yes) => yes && conn?.send({ t: 'member.resetPin', uid: user.id }));
+        .then((yes) => yes && tell({ t: 'member.resetPin', uid: user.id }));
     }
     case 'toggle-gifs': return toggleGifs();
     case 'open-view': return setView(el.dataset.view);
-    case 'approve': return conn?.send({ t: 'member.approve', uid: el.dataset.uid });
-    case 'deny': return conn?.send({ t: 'member.deny', uid: el.dataset.uid });
+    case 'approve': return tell({ t: 'member.approve', uid: el.dataset.uid });
+    case 'deny': return tell({ t: 'member.deny', uid: el.dataset.uid });
     case 'ban': {
       const user = state.users.get(el.dataset.uid);
       closePopover();
       if (!user) return;
       return confirmSheet({ title: `Ban ${user.name}?`, text: 'They’re signed out and can’t come back. Their messages stay (mods can delete them).', ok: 'Ban', danger: true })
-        .then((yes) => yes && conn?.send({ t: 'member.ban', uid: user.id }));
+        .then((yes) => yes && tell({ t: 'member.ban', uid: user.id }));
     }
     case 'set-role':
-      conn?.send({ t: 'member.role', uid: el.dataset.uid, role: el.dataset.role });
+      tell({ t: 'member.role', uid: el.dataset.uid, role: el.dataset.role });
       return closePopover();
     case 'claim-owner': {
       const key = $('owner-key').value.trim();
-      if (key) conn?.send({ t: 'owner.claim', key });
+      if (key && !tell({ t: 'owner.claim', key })) return;
       $('owner-key').value = '';
       return;
     }

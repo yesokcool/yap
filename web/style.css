@@ -1640,6 +1640,7 @@ a.btn { text-decoration: none; }
 /* This session's own lines in a channel ("Cleo joined — invited by Ada"), like AIM's "has entered the room". */
 .local-note { display: flex; align-items: center; gap: 4px; margin: 6px 8px 4px; color: var(--gray); font-size: 11px; }
 .local-note .icon { flex: none; width: 12px; height: 12px; }
+.local-note > span { min-width: 0; overflow-wrap: anywhere; }
 .away-sub { display: inline-flex; align-items: center; gap: 3px; color: var(--gray); font-style: italic; }
 .popover .away-sub { margin: 0 0 6px; }
 .away-now { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin: 2px 0 4px; }

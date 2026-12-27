@@ -3,7 +3,7 @@
 
 import { settings } from '../settings.js';
 import { icon } from '../icons.js';
-import { esc, renderBody, isJumbo, formatTime, formatDay, sameDay, plainHtml, youtubeLinkIn } from '../format.js';
+import { esc, renderBody, isJumbo, formatTime, formatDay, formatPast, sameDay, plainHtml, youtubeLinkIn } from '../format.js';
 import { doodleId } from '../doodle.js';
 import { gifHtml, watchGifs, forgetGifs } from '../gifs.js';
 import { isEncryptedNote } from '../vault.js';
@@ -51,7 +51,7 @@ export function renderMessages({ keep = 'auto' } = {}) {
       const fresh = since && !divided && m.ts > since && m.uid !== settings.uid && !m.pending;
       if (fresh) {
         divided = true;
-        nodes.push(nodeFor(`new:${channelId}:${since}`, `<div class="new-divider" id="new-divider"><span>New since ${esc(formatTime(since))}</span></div>`));
+        nodes.push(nodeFor(`new:${channelId}:${since}`, `<div class="new-divider" id="new-divider"><span>New since ${esc(formatPast(since))}</span></div>`));
       }
       const grouped = !newDay && !fresh && !afterNote && prev.uid === m.uid && m.ts - prev.ts < GROUP_MS;
       nodes.push(nodeFor(`msg:${m.id}`, messageHtml(m, grouped)));

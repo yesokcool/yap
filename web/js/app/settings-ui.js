@@ -6,7 +6,7 @@ import { CHIMES, playChime } from '../sounds.js';
 import { icon } from '../icons.js';
 import { esc } from '../format.js';
 import { $, awayOf, conn, isMod, myRole, state } from './state.js';
-import { ago, avatar, copyByHand, nameIn, nameOf, swatches, toast, untilText } from './ui.js';
+import { ago, avatar, copyByHand, nameIn, nameOf, swatches, tell, toast, untilText } from './ui.js';
 import { applyTheme } from './look.js';
 import { micVolume } from '../voice.js';
 import { postImage } from './uploads.js';
@@ -137,7 +137,7 @@ export function openSettings(tab) {
   form.name.value = settings.name;
   swatches($('settings-colors'), settings.color, (color) => {
     save({ color });
-    conn?.send({ t: 'profile', color });
+    tell({ t: 'profile', color });
     renderUserPanel();
   });
   form.theme.value = settings.theme;
@@ -514,7 +514,7 @@ export function bindSettings() {
         const name = form.name.value.trim();
         if (!name) return;
         save({ name });
-        conn?.send({ t: 'profile', name });
+        tell({ t: 'profile', name });
         return renderUserPanel();
       }
       case 'inputId':
@@ -558,7 +558,7 @@ export function bindSettings() {
         return renderUserPanel();
       case 'chime': {
         const chime = form.chime.value;
-        conn?.send({ t: 'profile', chime: chime === 'default' ? null : chime });
+        tell({ t: 'profile', chime: chime === 'default' ? null : chime });
         return playChime(chime, chime.startsWith('s:') ? state.sounds.get(chime.slice(2)) : null, { preview: true });
       }
       case 'soundboardVolume':
@@ -579,7 +579,7 @@ export function bindSettings() {
         save({ theme: form.theme.value });
         return applyTheme({ changed: true });
       case 'notifyMode':
-        return conn?.send({ t: 'notify.settings', mode: form.notifyMode.value });
+        return tell({ t: 'notify.settings', mode: form.notifyMode.value });
       case 'desktopNotify': {
         const choice = form.desktopNotify.value;
         if (choice !== 'off' && typeof Notification !== 'undefined' && Notification.permission !== 'granted') {

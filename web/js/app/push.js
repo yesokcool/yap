@@ -14,6 +14,9 @@ export async function currentPushSubscription() {
   return (await reg?.pushManager.getSubscription()) ?? null;
 }
 
+// The switch was just turned on, and the server hasn't answered yet. Only then does a
+// subscription turn your pushes on; the ones sent on every connect leave Off alone.
+let turningOn = false;
 
 export async function enableBrowserPush() {
   if (!pushSupported()) throw new Error('This browser can’t do pushes. On iPhone, add Yap to your Home Screen and open it from there.');
@@ -23,11 +26,13 @@ export async function enableBrowserPush() {
   const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
   await navigator.serviceWorker.ready;
   const sub = (await reg.pushManager.getSubscription()) ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64u(config.push.publicKey) }));
+  turningOn = true;
   sendPushSubscription(sub);
   state.browserPush = true;
 }
 
 export async function disableBrowserPush() {
+  turningOn = false;
   const sub = await currentPushSubscription();
   if (sub) {
     conn?.send({ t: 'push.unsubscribe', endpoint: sub.endpoint });
@@ -38,7 +43,12 @@ export async function disableBrowserPush() {
 
 function sendPushSubscription(sub) {
   const { endpoint, keys } = sub.toJSON();
-  conn?.send({ t: 'push.subscribe', endpoint, keys });
+  conn?.send({ t: 'push.subscribe', endpoint, keys, ...(turningOn ? { on: true } : {}) });
+}
+
+/** The server sent your push settings, so it has heard about the switch. */
+export function pushesAnswered() {
+  turningOn = false;
 }
 
 /** After every (re)connect: keep the server's copy of this browser's subscription fresh. */

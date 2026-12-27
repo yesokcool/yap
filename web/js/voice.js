@@ -195,6 +195,10 @@ export class Voice extends EventTarget {
   deafened = false;
   /** Push-to-talk is on: its key is held, or it's latched (double-tap). */
   pttDown = false;
+  /** Its key is held, as far as we know. */
+  get pttHeld() {
+    return this.#latch.held;
+  }
   /** Push-to-talk is latched on by a double-tap ("Live — tap to stop"). */
   get pttLatched() {
     return this.#latch.latched;
@@ -764,12 +768,13 @@ export class Voice extends EventTarget {
    * The push-to-talk key went down or up. Pressed twice within 400 ms it
    * stays open until the next press (PttLatch). Opening clicks at once (or
    * reminds you that you're muted); closing clicks when the gate closes,
-   * after the tail (#onLevel).
+   * after the tail (#onLevel). `again`: not a new press, the one before goes on.
    */
-  setPtt(down) {
+  setPtt(down, { again = false } = {}) {
     if (down === this.#latch.held) return;
     const latched = this.#latch.latched;
-    if (down) this.#latch.down(performance.now());
+    if (down && again) this.#latch.again();
+    else if (down) this.#latch.down(performance.now());
     else this.#latch.up();
     if (latched !== this.#latch.latched) this.#emit('ptt-latch', { latched: this.#latch.latched });
     const open = this.#latch.open;
@@ -787,7 +792,7 @@ export class Voice extends EventTarget {
     this.#applyGate();
   }
 
-  /** Push-to-talk off for good, latch and all (the input mode changed). */
+  /** Push-to-talk off for good, latch and all (the call is over, or the input mode changed). */
   releasePtt() {
     const latched = this.#latch.latched;
     this.#latch.reset();
@@ -1131,6 +1136,7 @@ export class Voice extends EventTarget {
 
   /** Fully off: no peers, no screen share, mic released, audio graph closed. */
   stop() {
+    this.releasePtt(); // (a double-tap keeps you live in this call, never in the next one)
     this.stopScreen(); // (out of the call = not sharing: PROTOCOL.md › Screen sharing)
     this.hangupAll();
     this.#watching.clear();

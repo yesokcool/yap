@@ -347,6 +347,12 @@ export const MIGRATIONS: ((sql: SqlStorage) => void)[] = [
     `);
     fillDrawPages(sql);
   },
+  // v22 (2026-12-24): which device a browser push belongs to (devices.token_hash), so
+  // signing that device out ends its pushes too: they had gone on, message previews and
+  // all. NULL = subscribed before this; the browser says it when Yap next opens there.
+  (sql) => {
+    sql.exec('ALTER TABLE push_subs ADD COLUMN token_hash TEXT');
+  },
 ];
 
 /**

@@ -14,6 +14,8 @@ export const noHover = matchMedia('(hover: none)');
 
 export const state = {
   sid: null,
+  /** Whose page this is: who was signed in as it loaded, then at the last `ready` (app.js › anotherPerson). */
+  owner: { uid: settings.uid, token: settings.token },
   status: 'connecting', // connecting | online | offline
   channels: new Map(),
   users: new Map(),
@@ -45,12 +47,16 @@ export const state = {
    * place in the order things went on the wire (0 = not sent yet).
    */
   outbox: [],
+  /** Your edits the server hasn't answered yet (chat.js › Edits): message id -> { channelId, body, text, sent, before, was }. */
+  edits: new Map(),
   /** channelId -> Map(uid -> expiresAt) */
   typing: new Map(),
   voiceChannel: null, // server-confirmed voice channel
   voiceWanted: null, // the one we're joining / in; survives reconnects
-  /** The call this tab was in before the page reloaded: { channelId, at } → "You were in …" [Rejoin] (voice-ui.js). */
+  /** The call this tab was in before the page reloaded, or was away for too long (`away`): { channelId, at, away? } → "You were in …" [Rejoin] (voice-ui.js). */
   rejoin: null,
+  /** When the server was last heard (any frame), by the clock on the wall. */
+  heardAt: 0,
   /** This session's voice resume key (ready.resumeKey). */
   resumeKey: null,
   /** Our call while the socket is down: { sid, key, at, channelId } (PROTOCOL.md › Voice › Keeping calls across reconnects). */
@@ -140,6 +146,8 @@ export function memberNames() {
 export const awayOf = (user) => (user?.away && (user.away.until === null || user.away.until > Date.now()) ? user.away : null);
 
 export const MAX_BODY = 40_000;
+/** A poll's question (LIMITS.pollQuestionChars). */
+export const MAX_POLL_QUESTION = 300;
 /** The server's limit on one frame, in characters of JSON (bigger ones are refused as bad_frame). */
 export const MAX_FRAME = 384 * 1024;
 export const LONG_CHARS = 3000;

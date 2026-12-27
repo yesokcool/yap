@@ -42,7 +42,7 @@ import {
 } from './protocol';
 import { WAITING, WEAK, devicesOf, onHandoff, onHello, onObsCreate, onObsRevoke, onResetPin, onRevokeDevice, onSetPin, onSignOut, onSignOutOthers, onVaultSet, resetPin, setTestPin, vaultOf } from './hub-accounts';
 import { DB_LIMIT_BYTES, EMOJI_RATE, addChannels, addEmoji, archiveChannels, checkInvite, invites, links, mergeUsers, modLog, onApprove, onBan, onChannelArchive, onChannelBitrate, onChannelCreate, onClaimOwner, onEmojiDelete, onEmojiRename, onInviteCreate, onInviteRevoke, onLinkAdd, onResetMain, resetMainKey, onLinkRemove, onRole, onStats, setRole, stats, unarchiveChannels, unmergeUser, type AddEmojiResult } from './hub-admin';
-import { exportPage, importBackup } from './hub-backup';
+import { exportPage, exportRows, importBackup, type ImportPart } from './hub-backup';
 import { addDrawing, gallery, onDrawHistory, onDrawNew, onDrawOpen, onDrawPin, onDrawRestore, onDrawSeg, onDrawState, onDrawStroke, onDrawUndo, onDrawVersion, onDrawWipe } from './hub-draw';
 import { addSound, hangs, onHangCancel, onHangSet, onSoundDelete, onSoundPlay, nextHangAt, onWhenGet, onWhenSet, sounds, startDueHangs } from './hub-extras';
 import { onDelete, onEdit, onHistory, onPersonalPlain, onPersonalSeal, onPin, onPins, onPollVote, onReact, onSearch, onSend, onShelf, onUnreadCounts } from './hub-messages';
@@ -244,7 +244,7 @@ export class Hub extends DurableObject<Env> {
           return onWhenSet(this, me, msg);
         case 'edit':
           this.limit(me.sid, 'edit', 10, 0.5);
-          return onEdit(this, me, msg);
+          return onEdit(this, ws, me, msg);
         case 'invite.create':
           this.limit(me.uid, 'invite', 5, 0.05);
           return await onInviteCreate(this, ws, me, msg);
@@ -375,11 +375,12 @@ export class Hub extends DurableObject<Env> {
         default: throw new ClientError('unknown_type', `Unknown message type "${(msg as { t: string }).t}".`);
       }
     } catch (err) {
+      const about = msg.t === 'edit' ? { id: String(msg.id) } : {}; // which edit: several can wait for their answer
       if (err instanceof ClientError) {
-        this.send(ws, { t: 'error', code: err.code, message: err.message, re: msg.t });
+        this.send(ws, { t: 'error', code: err.code, message: err.message, re: msg.t, ...about });
       } else {
         console.error('handler failed', msg.t, err);
-        this.send(ws, { t: 'error', code: 'internal', message: 'Server error.', re: msg.t });
+        this.send(ws, { t: 'error', code: 'internal', message: 'Server error.', re: msg.t, ...about });
       }
     }
   }
@@ -445,14 +446,15 @@ export class Hub extends DurableObject<Env> {
     this.drop(ws);
   }
 
-  private drop(ws: WebSocket) {
+  /** A session is over. `lost: false`: the server ended it (kick), so it isn't coming back to its call. */
+  private drop(ws: WebSocket, { lost = true } = {}) {
     const me = ws.deserializeAttachment() as Attachment;
     for (const key of this.buckets.keys()) if (key.startsWith(`${me.sid}:`)) this.buckets.delete(key);
     if (!me.hello) return;
     // Mark it gone first so broadcasts during teardown skip this socket.
     ws.serializeAttachment({ ...me, hello: false });
     // `lost`: the socket went without a voice.leave, so the call may come back (PROTOCOL.md › Voice › Keeping calls across reconnects).
-    if (me.vc) this.broadcast({ t: 'voice', sid: me.sid, channelId: null, muted: me.muted, deafened: me.deafened, lost: true });
+    if (me.vc) this.broadcast({ t: 'voice', sid: me.sid, channelId: null, muted: me.muted, deafened: me.deafened, ...(lost ? { lost } : {}) });
     if (me.vc && !me.listen) this.obsAccountLeft(me.uid, me.vc);
     if (me.sdirty) saveSpot(this, me.uid, me.sx!, me.sy ?? 0, me.sd ?? 0);
     if (visible(me)) this.broadcast({ t: 'session.leave', sid: me.sid });
@@ -884,11 +886,15 @@ export class Hub extends DurableObject<Env> {
     return addEmoji(this, input);
   }
 
-  async exportPage(afterTs: number, limit: number) {
-    return exportPage(this, afterTs, limit);
+  async exportPage(afterTs: number, limit: number, paged?: boolean) {
+    return exportPage(this, afterTs, limit, paged);
   }
 
-  async importBackup(part: { phase: string; data?: Record<string, unknown>; messages?: Record<string, unknown>[] }): Promise<{ ok: boolean; message?: string; count?: number }> {
+  async exportRows(table: string, after: number) {
+    return exportRows(this, table, after);
+  }
+
+  async importBackup(part: ImportPart): Promise<{ ok: boolean; message?: string; count?: number }> {
     return importBackup(this, part);
   }
 
@@ -962,7 +968,7 @@ export class Hub extends DurableObject<Env> {
    * leaves voice and any shared view for everyone first, then closes.
    */
   kick(ws: WebSocket, code: number, reason: string) {
-    this.drop(ws);
+    this.drop(ws, { lost: false }); // (not coming back: nobody keeps their side of the call)
     this.closeQuietly(ws, code, reason);
   }
 

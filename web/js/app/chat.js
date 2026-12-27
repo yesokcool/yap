@@ -5,7 +5,7 @@
 import { settings, save } from '../settings.js';
 import { sounds } from '../sounds.js';
 import { icon } from '../icons.js';
-import { plainText } from '../format.js';
+import { esc, plainText, renderBody } from '../format.js';
 import { findMentions } from '../mentions.js';
 import { renderAll } from '../app.js';
 import { $, MAX_FRAME, coarsePointer, conn, firstTextChannel, state } from './state.js';
@@ -15,7 +15,7 @@ import { renderChannels } from './sidebar.js';
 import { nearBottom, nodeCache, renderMessages, renderNewPill, renderTyping } from './messages.js';
 import { cancelEdit, cancelReply, putBack, renderStaged } from './composer.js';
 import { renderResultList } from './search.js';
-import { renderShelfGrid } from './extras.js';
+import { recountUnread, renderShelfGrid } from './extras.js';
 
 /** Just let in from the waiting room: a chime, a word in the tab title if it's in the background, and "say hi". */
 export function welcomeIn() {
@@ -100,7 +100,7 @@ export function onDeleted({ id, channelId }) {
   state.expanded.delete(id);
   if (state.search.results.some((m) => m.id === id)) {
     state.search.results = state.search.results.filter((m) => m.id !== id);
-    if ($('search-dialog').open && !state.search.pending) renderResultList($('search-results'), state.search.results, { q: state.search.q });
+    if ($('search-dialog').open && !state.search.pending) renderResultList($('search-results'), state.search.results, { q: state.search.q, here: state.search.here });
   }
   if ($('pins-dialog').open && state.pinsChannel === channelId) {
     $('pins-list').querySelector(`[data-action="open-result"][data-id="${CSS.escape(id)}"]`)?.closest('li')?.remove();
@@ -110,6 +110,8 @@ export function onDeleted({ id, channelId }) {
     state.shelf.items = state.shelf.items.filter((m) => m.id !== id);
     if ($('shelf-dialog').open) renderShelfGrid();
   }
+  const channel = state.channels.get(channelId);
+  if (channel?.kind === 'text' && isUnread(channel)) recountUnread();
   renderMessages();
 }
 
@@ -159,6 +161,7 @@ export function sendOutbox() {
     }
     if (!conn?.send(entry.frame)) return;
     entry.out = ++wireCount;
+    entry.at = Date.now();
     if (pacing) return;
   }
 }
@@ -202,15 +205,87 @@ export function onSendError(msg) {
 
 /**
  * The socket dropped: nothing is out any more, and `ready` sends the outbox
- * again. A send that was out without a copy to show (a picture, a poll) may
- * have arrived, so it isn't sent twice; one with a copy goes again (as before).
+ * again, same nonces. What had arrived after all is answered with the message
+ * it made, not posted twice (PROTOCOL.md › `send`).
  */
 export function onSendsLost() {
   clearTimeout(resendTimer);
   resendTimer = null;
   pacing = false;
-  state.outbox = state.outbox.filter((e) => !e.out || state.pending.has(e.nonce));
   for (const e of state.outbox) Object.assign(e, { out: 0, tries: 0 });
+}
+
+// ── Edits ─────────────────────────────────────────────────────────────────
+// An edit shows at once and stays in state.edits until the server answers it:
+// `edited`, or an error with re: 'edit' and its id. One without an answer when
+// the socket went goes again after `ready`. Each says which text it replaces
+// (`was`), so the server never puts an old one over a newer edit from another
+// device, also one that arrived while you were writing; one that can't be saved
+// says so, with what you wrote.
+
+/**
+ * Send your edit of `m`. `text` = what you wrote (in a sealed note, `body`
+ * isn't it); `from` = the text you started from (composer.js › startEdit).
+ * If it isn't saved, the message shows `before` again.
+ */
+export function queueEdit(m, body, text, from) {
+  const waiting = state.edits.get(m.id);
+  const entry = { channelId: m.channelId, before: { body: m.body, editedAt: m.editedAt }, was: from.editedAt ?? 0, ...waiting, body, text };
+  state.edits.set(m.id, entry);
+  Object.assign(m, { body, editedAt: Date.now() });
+  if (!waiting) sendEdit(m.id, entry); // (else once the one before it is answered)
+}
+
+function sendEdit(id, entry) {
+  entry.sent = entry.body;
+  // Too big for one frame: the server would refuse it without saying which edit it was.
+  if (JSON.stringify(editFrame(id, entry)).length > MAX_FRAME) return onEditError({ id, message: "It's too long to send in one go." });
+  entry.at = Date.now();
+  if (state.status === 'online') conn?.send(editFrame(id, entry)); // (else `ready` sends it)
+}
+
+const editFrame = (id, entry) => ({ t: 'edit', id, body: entry.sent, was: entry.was });
+
+/** Connected again: what had no answer. The server says the same again if it had arrived after all. */
+export function resendEdits() {
+  for (const [id, entry] of state.edits) {
+    entry.at = Date.now();
+    conn?.send(editFrame(id, entry));
+  }
+}
+
+/** A message was edited: by you here (the server has your edit), or somewhere else. */
+export function onEdited({ id, body, editedAt }) {
+  const entry = state.edits.get(id);
+  if (entry?.sent !== body) return;
+  const stands = { body, editedAt: editedAt || undefined };
+  if (state.editing?.id === id) state.editing.from = stands; // (you're already changing what you just saved)
+  if (entry.body === body) return state.edits.delete(id);
+  Object.assign(entry, { before: stands, was: editedAt || 0 }); // you've edited it again since: that one now
+  sendEdit(id, entry);
+}
+
+/** An edit wasn't saved: the message shows what it says on the server again, and a line in the channel has what you wrote. */
+export function onEditError({ id, code, message }) {
+  const entry = state.edits.get(id);
+  if (!entry) return toast(message);
+  state.edits.delete(id);
+  if (state.editing?.id === id) state.editing.from = { body: entry.before.body, editedAt: entry.was || undefined };
+  const m = state.history.get(entry.channelId)?.messages.find((x) => x.id === id);
+  if (m?.body === entry.body) Object.assign(m, entry.before);
+  const gone = code === 'no_message';
+  const why = `Your edit wasn’t saved${gone ? ': the message was deleted.' : code === 'edited' ? ': the message was changed somewhere else meanwhile.' : `. ${message}`}`;
+  toast(why);
+  addLocalNote(entry.channelId, `edit:${id}`, `${icon('pencil')}<span>${esc(why)}${gone ? '' : ` You wrote: ${renderBody(entry.text)}`}</span>`);
+}
+
+/** How long the server may take to answer before what you wrote counts as still waiting. */
+const ANSWER_MS = 2000;
+
+/** Would closing the tab now lose something you wrote? (What only just went out on a working connection arrives anyway.) */
+export function stillWaiting() {
+  const late = (e) => state.status !== 'online' || Date.now() - e.at > ANSWER_MS;
+  return state.sendingPictures > 0 || state.outbox.some((e) => !e.out || late(e)) || [...state.edits.values()].some(late);
 }
 
 // ── Text actions ──────────────────────────────────────────────────────────
