@@ -54,7 +54,7 @@ const fake = http.createServer((req, res) => {
       return json({ schema: 22, ...(after ? {} : { ...tables, more: Object.keys(more) }), messages: page, next });
     }
     if (url.pathname === '/api/admin/export') return json({ schema: 18, channels: [], ...server.tables, messages: url.searchParams.get('after') === '0' ? server.messages : [], next: null });
-    if (url.pathname === '/api/admin/stats') return json({ hub: { databaseBytes: 1, messages: server.messages.length }, media: { databaseBytes: 1 } });
+    if (url.pathname === '/api/admin/stats') return json({ hub: { databaseBytes: 1, messages: server.messages.length }, media: { blobs: [...server.blobs.keys()].filter((id) => !server.erasedMidway.has(id)).length, databaseBytes: 1 } });
     if (url.pathname === '/api/admin/media') return json([...server.blobs.values()].map((b) => ({ id: b.id, mime: b.mime, size: b.bytes.length })));
     const one = url.pathname.match(/^\/api\/admin\/media\/([a-f0-9]{32})$/);
     if (one) {
@@ -103,6 +103,7 @@ const picture = file('a picture in a post');
 const sealed = file('sealed bytes', 'application/octet-stream');
 const orphan = file('uploaded, never sent');
 const ghost = file('erased while the backup ran');
+const fresh = file('uploaded to the emptied server');
 
 await test('backup: every file the server lists; one erased in between is skipped, not a failure', async () => {
   server.tables = { emojis: [{ id: emoji.id, name: 'party' }], users: [], reactions: [], drawings: [], sounds: [] };
@@ -129,6 +130,89 @@ await test('backup: a file stays while the server or a kept snapshot needs it, a
   const out = await tool('backup.mjs', [], { YAP_BACKUP_DIR: backupDir });
   assert.match(out, /1 no longer needed removed/);
   assert.deepEqual(saved(), ids(emoji, orphan), 'nothing needs the picture any more');
+});
+
+/** A backup folder with 60 older snapshots, and last night's from a server with 8 messages and 6 files (2 of them sealed). */
+const DAY = 86_400_000;
+const nights = async (name) => {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(dir);
+  server.tables = { emojis: [{ id: emoji.id, name: 'party' }] };
+  server.messages = Array.from({ length: 8 }, (_, i) => ({ id: `m${i}`, body: 'hi', ts: i + 1, deletedAt: null }));
+  server.blobs = new Map([emoji, picture, orphan, file('one more'), sealed, file('sealed too', 'application/octet-stream')].map((b) => [b.id, b]));
+  const old = zlib.gzipSync(JSON.stringify({ format: 'yap-backup', messages: server.messages.slice(0, 5), emojis: [], stats: { media: { blobs: 4 } } }));
+  for (let i = 0; i < 60; i++) fs.writeFileSync(path.join(dir, `yap-${new Date(Date.UTC(2000, 0, 1) + i * DAY).toISOString().slice(0, 10)}.json.gz`), old);
+  const list = () => fs.readdirSync(dir).filter((f) => f.endsWith('.json.gz')).sort();
+  const files = () => fs.readdirSync(path.join(dir, 'media')).sort();
+  const run = () => tool('backup.mjs', [], { YAP_BACKUP_DIR: dir });
+  const out = await run();
+  assert.doesNotMatch(out, /WARNING/);
+  assert.deepEqual([list().length, list()[0], files().length], [60, 'yap-2000-01-02.json.gz', 6], 'a normal night: the oldest snapshot goes');
+  // A day passes: the snapshot just made becomes an earlier day's.
+  let day = 0;
+  const nextDay = () => fs.renameSync(path.join(dir, list().at(-1)), path.join(dir, `yap-2010-01-0${++day}.json.gz`));
+  return { dir, list, files, run, nextDay };
+};
+
+await test('backup: a server that lost everything: the backup keeps every snapshot and file, night after night, and says so', async () => {
+  const { dir, list, files, run, nextDay } = await nights('emptied');
+  const before = files();
+  const good = fs.readFileSync(path.join(dir, list().at(-1)));
+  server.tables = { emojis: [] };
+  server.messages = [];
+  server.blobs = new Map();
+  await assert.rejects(run(), (err) => /backup FAILED: the server has only 0 messages, and today's earlier copy .* has 8/.test(err.stderr));
+  assert.ok(good.equals(fs.readFileSync(path.join(dir, list().at(-1)))), 'the same day: that copy is not replaced');
+  for (let night = 1; night <= 3; night++) {
+    nextDay();
+    if (night === 2) {
+      // Someone has said hi on the emptied server, with a picture.
+      server.blobs.set(fresh.id, fresh);
+      server.messages = [{ id: 'new', body: 'hi?', ts: 1, image: { id: fresh.id, width: 1, height: 1 }, deletedAt: null }];
+    }
+    const lines = (await run()).trim().split('\n');
+    assert.match(lines[0], /backup ok/);
+    assert.match(lines[1], /WARNING: the server has [01] messages and [01] stored files, down from 8 and 6 in yap-/);
+    assert.ok(lines[1].length <= 300, `${lines[1].length} characters`);
+    assert.equal(list().length, 60 + night);
+    assert.deepEqual(files().filter((f) => !f.startsWith(fresh.id)), before);
+  }
+  // Emptied on purpose: everything moved elsewhere, as the warning says. The next night starts afresh, and the old files stay with their snapshots.
+  const moved = path.join(tmp, 'moved');
+  fs.mkdirSync(moved);
+  for (const f of fs.readdirSync(dir)) fs.renameSync(path.join(dir, f), path.join(moved, f));
+  assert.doesNotMatch(await run(), /WARNING/);
+  assert.deepEqual([list().length, files().length], [1, 1]);
+  assert.deepEqual(fs.readdirSync(path.join(moved, 'media')).filter((f) => !f.startsWith(fresh.id)).sort(), before);
+});
+
+await test('backup: only the stored files are lost: none leave the backup; back to normal, one its owner deleted does', async () => {
+  const { list, files, run, nextDay } = await nights('files-lost');
+  const all = server.blobs;
+  server.blobs = new Map([[fresh.id, fresh]]);
+  nextDay();
+  assert.match(await run(), /WARNING: the server has 8 messages and 1 stored files, down from 8 and 6 /);
+  assert.deepEqual([list().length, files().length], [61, 7]);
+  // The files are back, but for one sealed picture its owner deleted.
+  server.blobs = new Map([...all].filter(([id]) => id !== sealed.id));
+  nextDay();
+  const out = await run();
+  assert.doesNotMatch(out, /WARNING/);
+  assert.match(out, /2 no longer needed removed/);
+  assert.deepEqual([list().length, files().length, files().includes(`${sealed.id}.bin`)], [60, 5, false]);
+});
+
+await test('backup: a damaged snapshot: the night’s backup still works, and no file it may need goes', async () => {
+  const { dir, list, files, run, nextDay } = await nights('damaged');
+  nextDay();
+  const damaged = list()[30];
+  fs.writeFileSync(path.join(dir, damaged), 'half a fi');
+  assert.doesNotMatch(await run(), /WARNING/, 'nothing to say while nothing would go');
+  server.blobs.delete(orphan.id);
+  const out = await run();
+  assert.match(out, /backup ok/);
+  assert.ok(out.includes(`WARNING: ${damaged} can't be read`), out);
+  assert.deepEqual([list().length, files().length], [60, 6]);
 });
 
 await test('restore: the files the backup uses, and sealed pictures; nothing else', async () => {

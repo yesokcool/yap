@@ -6,7 +6,9 @@
 // doodles, clips, sealed pictures) into a content-addressed media folder.
 // Safe to run any time; files are only downloaded once. Keeps the newest 60
 // daily snapshots, and only the files the server or one of them still uses
-// (a deleted post's picture goes once no kept snapshot shows it).
+// (a deleted post's picture goes once no kept snapshot shows it). When the
+// server suddenly has less than half of what a kept snapshot had, it may have
+// been emptied by mistake: then nothing is deleted here, and a WARNING says so.
 //
 //   node tools/backup.mjs                 # server + admin key: see tools/instance.mjs
 //   YAP_URL=… YAP_ADMIN_KEY=… YAP_BACKUP_DIR=… node tools/backup.mjs
@@ -28,6 +30,16 @@ async function get(pathname, key) {
   const res = await fetch(`${BASE}${pathname}`, { headers: { Authorization: `Bearer ${key}` } });
   if (!res.ok) throw new Error(`${pathname}: HTTP ${res.status} ${await res.text()}`);
   return res;
+}
+
+/** What a kept snapshot had: its messages, the server's stored files that day, and the files it needs. Null when it can't be read. */
+function openSnapshot(name) {
+  try {
+    const old = JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(DIR, name))));
+    return { name, messages: old.messages.length, files: old.stats?.media?.blobs ?? 0, needs: referencedMedia(old) };
+  } catch {
+    return null;
+  }
 }
 
 async function main() {
@@ -65,6 +77,11 @@ async function main() {
 
   const stamp = new Date().toISOString().slice(0, 10);
   const file = path.join(DIR, `yap-${stamp}.json.gz`);
+  // A second run on the same day replaces that day's snapshot, but never with one from a server that lost its messages since.
+  const earlier = fs.existsSync(file) ? openSnapshot(path.basename(file)) : null;
+  if (earlier && backup.messages.length < earlier.messages / 2) {
+    throw new Error(`the server has only ${backup.messages.length} messages, and today's earlier copy (${earlier.name}) has ${earlier.messages}. That copy was kept, and nothing was deleted from the backup.`);
+  }
   fs.writeFileSync(`${file}.tmp`, zlib.gzipSync(JSON.stringify(backup)));
   fs.renameSync(`${file}.tmp`, file);
 
@@ -88,21 +105,26 @@ async function main() {
     fetched++;
   }
 
-  // Keep the newest KEEP snapshots.
+  // Did the server lose things? (Not by people deleting posts: those stay in the export as empty rows.)
   const snapshots = fs.readdirSync(DIR).filter((f) => /^yap-\d{4}-\d{2}-\d{2}\.json\.gz$/.test(f)).sort();
-  for (const old of snapshots.slice(0, Math.max(0, snapshots.length - KEEP))) fs.unlinkSync(path.join(DIR, old));
+  const opened = new Map(snapshots.map((name) => [name, openSnapshot(name)]));
+  const fuller = [...opened.values()].filter((s) => s && (backup.messages.length < s.messages / 2 || listed.length < s.files / 2)).pop();
+
+  // Keep the newest KEEP snapshots (all of them, if it did).
+  const old = fuller ? [] : snapshots.slice(0, Math.max(0, snapshots.length - KEEP));
+  for (const name of old) fs.unlinkSync(path.join(DIR, name));
 
   // And only the files someone still needs: the server's, or a kept snapshot's
   // (to restore it). A deleted post's picture, or a sealed picture its owner
-  // deleted, goes once nothing refers to it.
+  // deleted, goes once nothing refers to it. All stay if the server lost things
+  // (no snapshot names the sealed ones), or if a snapshot can't say what it needs.
   let pruned = 0;
   const onServer = new Set(listed.map((b) => b.id));
   const unlisted = fs.readdirSync(media).filter((f) => !onServer.has(f.split('.')[0]));
-  if (unlisted.length) {
-    const needed = new Set();
-    for (const snapshot of snapshots.slice(-KEEP)) {
-      for (const id of referencedMedia(JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(DIR, snapshot)))))) needed.add(id);
-    }
+  const kept = snapshots.slice(old.length);
+  const unreadable = kept.find((name) => !opened.get(name));
+  if (!fuller && !unreadable) {
+    const needed = new Set(kept.flatMap((name) => [...opened.get(name).needs]));
     for (const f of unlisted) {
       if (needed.has(f.split('.')[0]) && !f.endsWith('.tmp')) continue;
       fs.unlinkSync(path.join(media, f));
@@ -116,6 +138,15 @@ async function main() {
       `(${backup.messages.length} messages, ${backup.emojis.length} emojis, +${fetched} files${gone ? `, ${gone} erased meanwhile` : ''}${pruned ? `, ${pruned} no longer needed removed` : ''}; ` +
       `chat db ${mb(stats.hub.databaseBytes)} / 1 GB, media db ${mb(stats.media.databaseBytes)} / 1 GB; ${Date.now() - started} ms)`,
   );
+  const warn = (text) => console.log(`${new Date().toISOString()} WARNING: ${text}`);
+  if (fuller) {
+    warn(
+      `the server has ${backup.messages.length} messages and ${listed.length} stored files, down from ${fuller.messages} and ${fuller.files} in ${fuller.name}. ` +
+        'Nothing was deleted from the backup. If they were removed on purpose, move everything in the backups folder somewhere else; if not, restore the server from it.',
+    );
+  } else if (unreadable && unlisted.length) {
+    warn(`${unreadable} can't be read (it may be damaged), so no stored files were deleted from the backup.`);
+  }
   // Heads-up well before a database fills (Yap also warns the owner/mods in the app).
   for (const [name, bytes] of [['chat', stats.hub.databaseBytes], ['media', stats.media.databaseBytes]]) {
     if (bytes > 0.8 * 1024 ** 3) console.log(`${new Date().toISOString()} WARNING: the ${name} database is ${mb(bytes)} — over 80% of its 1 GB.`);

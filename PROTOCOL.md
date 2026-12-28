@@ -1450,6 +1450,15 @@ launchd (macOS). Put `backups/` (or `YAP_BACKUP_DIR`) somewhere synced for an
 off-site, versioned copy. `backups/media/` keeps a file while the server has it
 or a kept snapshot refers to it (`referencedMedia()` in `tools/lib.mjs`), so a
 deleted post's picture leaves the backups once no kept snapshot shows it.
+When the server has less than half the messages or stored files that a kept
+snapshot had, it may have been emptied by mistake (or be a new one at the same
+address): the backup then deletes nothing, of its snapshots or its files, and
+says so in a `WARNING` line after `backup ok`, every run until the server is
+restored or everything in the folder is moved somewhere else. Move `media/` along
+with the snapshots: they need its files, and the next run deletes those no
+snapshot left in the folder refers to. A second run on the same day won't replace
+that day's snapshot with one from a server that has lost half its messages since
+(`backup FAILED`).
 
 **Disaster recovery** (Cloudflare account gone, database lost beyond the 30-day
 window): deploy Yap to the new place with the **same `PIN_PEPPER`** (keep a copy

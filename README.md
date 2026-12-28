@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshot-light.png">
-  <img alt="Yap in its Windows 98 look: channels and a voice call on the left, a conversation with a poll and dice rolls on the right" src="docs/screenshot-dark.png">
+  <img alt="Yap in its Windows 98 look: five friends in a voice call, a chat with a cat picture and a poll, and a phone in front showing four of them around the campfire in Space" src="docs/screenshot-dark.png">
 </picture>
 
 A small, calm voice and chat app for one group of friends: **text channels and voice
