@@ -29,6 +29,7 @@ struct ChannelGoneTests {
         voice.onEvent = { events.append($0) }
         voice.onEndedByServer = { endedByServer += 1 }
         // Our join lands (the server's echo of it).
+        voice.wantedChannelId = "lounge"
         client.receiveForTesting(.voice(sid: "s1", channelId: "lounge", muted: false, deafened: false, screen: false))
         #expect(voice.channelId == "lounge")
         let feeder = SyntheticScreenFeeder(width: 64, height: 36, fps: 5)

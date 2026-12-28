@@ -1759,6 +1759,11 @@ await test('replies: carry who/what they answer, in history too; replying across
   b.send({ t: 'send', channelId: other.id, body: 'wrong room', replyTo: replyTarget.id });
   assert.equal((await b.next((m) => m.t === 'error' && m.re === 'send')).code, 'no_message');
   a.send({ t: 'channel.archive', channelId: other.id });
+  // The quote is cut to 200 characters, but never through an emoji: the desktop app can't read a frame with half of one.
+  a.send({ t: 'send', channelId: 'general', body: `${'y'.repeat(199)}🦊 and more`, nonce: 'q2' });
+  const long = (await a.next((m) => m.t === 'message' && m.nonce === 'q2')).message;
+  b.send({ t: 'send', channelId: 'general', body: 'ok', replyTo: long.id, nonce: 'r2' });
+  assert.equal((await b.next((m) => m.t === 'message' && m.nonce === 'r2')).message.reply.body, 'y'.repeat(199));
   // Save to Personal: a note in your Personal space may point at any message you can read.
   const personal = `p_${b.uid}`;
   b.send({ t: 'send', channelId: personal, body: '', replyTo: replyTarget.id, nonce: 'save1' });
@@ -2297,6 +2302,15 @@ await test('drawing: layers travel with strokes; a wipe empties one layer for ev
   const st = await b.next((m) => m.t === 'draw.state');
   assert.equal(st.strokes.some((s) => s.id === top), false, 'the top layer is empty');
   assert.ok(st.strokes.some((s) => s.id === bottom), 'the bottom layer is untouched');
+  // Sent again after a reconnect: the one still there is kept once, the wiped one stays off, for the others too.
+  a.inbox = a.inbox.filter((m) => m.t !== 'draw.state'); // (the test before's)
+  a.send({ t: 'draw.stroke', sk: top, c: '#000000', w: 14, e: false, p: [10, 10, 20, 20], l: 2 });
+  a.send({ t: 'draw.stroke', sk: bottom, c: '#000000', w: 14, e: false, p: [30, 30, 40, 40] });
+  a.send({ t: 'draw.state' });
+  const ids = (await a.next((m) => m.t === 'draw.state')).strokes.map((s) => s.id).filter((id) => id === top || id === bottom);
+  assert.deepEqual(ids, [bottom]);
+  await b.next((m) => m.t === 'draw.stroke' && m.stroke.id === bottom);
+  assert.equal(b.inbox.some((m) => m.t === 'draw.stroke' && m.stroke.id === top), false, 'nobody sees the wiped one again');
 });
 
 await test('drawings: save pins the easel; new and open move the easel for everyone (nothing with ink is lost); take down and put back', async () => {
@@ -2913,6 +2927,9 @@ await test('away messages: everyone sees them; mentioning someone away tells onl
   assert.equal(await sendErr(A, 'profile'), 'bad_away');
   A.send({ t: 'profile', away: { text: '   ', until: null } });
   assert.equal(await sendErr(A, 'profile'), 'bad_away');
+  // 80 characters to a person, 81 to the server: the emoji at the cut goes whole.
+  A.send({ t: 'profile', away: { text: `${'z'.repeat(79)}🦊`, until: null } });
+  assert.equal((await B.next((m) => m.t === 'user' && m.user.id === A.uid && m.user.away?.text.startsWith('zz'))).user.away.text, 'z'.repeat(79));
   A.send({ t: 'profile', away: null });
   assert.equal((await B.next((m) => m.t === 'user' && m.user.id === A.uid && !m.user.away)).user.away, undefined);
   A.send({ t: 'profile', chime: 'tada' });

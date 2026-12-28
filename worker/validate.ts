@@ -13,11 +13,18 @@ export class ClientError extends Error {
   }
 }
 
+/**
+ * At most `max` characters (UTF-16 units), never half an emoji: a cut between
+ * its two halves would go out as a lone "\ud83d", and the desktop app drops the
+ * whole frame it's in (a Rust string can't hold one).
+ */
+export const cut = (text: string, max: number): string => text.slice(0, max).replace(/\p{Cs}/gu, '');
+
 export function cleanName(value: unknown, max: number): string {
   if (typeof value !== 'string') return '';
   // Strip control characters, collapse whitespace, cap length. NFC, so an "é"
   // typed as e + accent is the same name as one typed as é.
-  return value.normalize('NFC').replace(/[\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim().slice(0, max);
+  return cut(value.normalize('NFC').replace(/[\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim(), max);
 }
 
 /**
@@ -138,7 +145,7 @@ export function cleanStroke(value: unknown, maxNumbers: number): Omit<Stroke, 'u
   }
   if (v.k === 'poly') stroke.k = 'poly';
   if (v.k === 'text') {
-    const text = typeof v.text === 'string' ? v.text.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200) : '';
+    const text = typeof v.text === 'string' ? cut(v.text.replace(/[\u0000-\u001f\u007f]/g, ' ').trim(), 200) : '';
     if (!text || p.length !== 2) return null;
     Object.assign(stroke, { k: 'text', text });
   }

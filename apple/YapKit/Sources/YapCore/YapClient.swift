@@ -118,6 +118,8 @@ public final class YapClient {
     public var returnedDraft: ReturnedDraft?
     /// My sends in flight, and the line `slow_down` puts them in.
     @ObservationIgnored var sendLine = SendLine()
+    /// My edits the server hasn't answered yet (they go again after a reconnect).
+    @ObservationIgnored var editLine = EditLine()
     @ObservationIgnored var pacer: Task<Void, Never>?
     /// channelId → uid → when their "typing" expires.
     public internal(set) var typing: [String: [String: Date]] = [:]

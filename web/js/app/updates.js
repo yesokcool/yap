@@ -44,7 +44,7 @@ const serverAnswers = () => state.status !== 'offline' && Date.now() - state.hea
 
 function quietMoment() {
   // (Nothing written or on its way: a picture waiting in the tray, or still uploading, counts.)
-  return serverAnswers() && !state.voiceWanted && !$('input').value.trim() && !state.staged && !state.stagedDrafts.size && !state.sendingPictures && !state.outbox.length && !state.edits.size && !document.querySelector('dialog[open]') && !drawBoard?.drawing && !watchParty.busy()
+  return serverAnswers() && !state.voiceWanted && !$('input').value.trim() && !state.staged && !state.stagedDrafts.size && !state.sendingPictures && !state.outbox.length && !state.edits.size && !document.querySelector('dialog[open]') && !drawBoard?.drawing && !drawBoard?.waiting() && !watchParty.busy()
     && (document.visibilityState === 'hidden' || Date.now() - lastActivity > IDLE_RELOAD_MS);
 }
 
@@ -53,9 +53,17 @@ export function maybeUpdate() {
   else if (state.updateReady) renderUpdateBar();
 }
 
+/** What's in the message box. In the middle of an edit: the words waiting behind it, and the edit if you'd changed anything. */
+function typed() {
+  const text = $('input').value;
+  if (!state.editing) return text;
+  const { draft, shown } = state.editing;
+  return [draft, text === shown ? '' : text].filter((t) => t?.trim()).join('\n');
+}
+
 export function reloadForUpdate() {
   try {
-    sessionStorage.setItem('yap.resume', JSON.stringify({ channel: settings.channel, draft: $('input').value, drafts: [...state.drafts], view: state.view }));
+    sessionStorage.setItem('yap.resume', JSON.stringify({ channel: settings.channel, draft: typed(), drafts: [...state.drafts], view: state.view }));
   } catch {}
   location.reload();
 }
@@ -65,9 +73,11 @@ export function restoreAfterUpdate() {
     const resume = JSON.parse(sessionStorage.getItem('yap.resume') || 'null');
     sessionStorage.removeItem('yap.resume');
     if (!resume) return;
-    if (resume.channel === settings.channel && resume.draft) $('input').value = resume.draft;
-    // (Other channels' drafts too: an update never throws away what you'd typed.)
-    for (const [id, text] of Array.isArray(resume.drafts) ? resume.drafts : []) if (typeof id === 'string' && typeof text === 'string') state.drafts.set(id, text);
+    // (Other channels' drafts too: an update never throws away what you'd typed. Which channel is
+    // open may have changed: another window of yours can be on a different one.)
+    for (const [id, text] of [...(Array.isArray(resume.drafts) ? resume.drafts : []), [resume.channel, resume.draft]]) if (typeof id === 'string' && typeof text === 'string' && text) state.drafts.set(id, text);
+    $('input').value = state.drafts.get(settings.channel) ?? '';
+    state.drafts.delete(settings.channel);
     if (resume.view && resume.view !== 'chat') state.restoreView = resume.view;
   } catch {}
 }

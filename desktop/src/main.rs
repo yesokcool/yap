@@ -66,6 +66,8 @@ OPTIONS (headless test mode):
   --mute-after SECS    Toggle mute after SECS (tests mute propagation)
   --drop-socket-at S   Drop the socket S seconds in (comma-separated for more);
                        the call is kept across it (RESUME / GHOST / CHIME lines)
+  --sleep-at S:MIN     S seconds in, act as if the computer had slept MIN minutes
+                       (5 or more in a call: out of it, a REJOIN line)
   --hear-yourself WAV  Once in voice, run Settings › Voice › Hear yourself and save
                        what came out of the codec (HEAR lines)
   --call-report FILE   At the end, write the call report there (CALLREPORT line)
@@ -187,6 +189,7 @@ fn main() {
             "--duration" => h.duration = need(&mut args, "--duration").parse().ok(),
             "--mute-after" => h.mute_after = need(&mut args, "--mute-after").parse().ok(),
             "--drop-socket-at" => h.drop_socket_at = need(&mut args, "--drop-socket-at").split(',').filter_map(|s| s.trim().parse().ok()).collect(),
+            "--sleep-at" => h.sleep_at = need(&mut args, "--sleep-at").split_once(':').and_then(|(s, m)| Some((s.parse().ok()?, m.parse().ok()?))),
             "--hear-yourself" => h.hear_yourself = Some(need(&mut args, "--hear-yourself")),
             "--call-report" => h.call_report = Some(need(&mut args, "--call-report")),
             "--expect" => h.expect = Some(need(&mut args, "--expect")),

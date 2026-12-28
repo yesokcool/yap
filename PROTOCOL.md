@@ -580,6 +580,14 @@ of the drawings people pinned.
   on. Clients drop `draw.seg`, `draw.stroke` and `draw.wipe` for another
   drawing than the one they show; the server keeps a late stroke on its own
   drawing.
+- **Strokes and a dropped connection:** nothing answers a stroke, so a client
+  keeps the ones it couldn't send, and the ones it sent in the last minute (on a
+  connection that may have been dead already). When `draw.state` comes after a
+  reconnect, those that aren't in it stay on the page and are sent again with
+  the same `sk` (a few at once, then no faster than the server takes them), and
+  the client asks for `draw.state` once more. The server keeps an `sk` once, and
+  one that had arrived and was taken off meanwhile (an undo, a wipe) stays off:
+  what the second `draw.state` still lacks is gone.
 - **Versions (History):** the server keeps the ids of a drawing's live
   strokes as a version: when it's saved (with that picture), before a wipe,
   before going back, when it leaves the easel, and while people draw, before
@@ -1275,10 +1283,47 @@ hand over when **both** do it.
   coming back, so nobody keeps their side.
 - **Banned or signed out in a call, your own side:** leave the call and close
   the mic at once (`error` `banned`/`denied`, a close with 4001 or 4003 "wrong
-  invite key", or `bad_token` after a reconnect). Audio goes straight between
-  people, so it would go on without the server. The others also let go of
-  anyone they're keeping ("reconnecting…") when a `user` event says that
-  account is `banned`.
+  invite key", or any `error` to the `hello` of a reconnect: `bad_token`, but
+  also `internal` or `bad_version`, since the sign-in screen shows then).
+  Audio goes straight between people, so it would go on without the server.
+  Nothing offers that call again, also when it had already ended here before
+  you heard (*Away for 5 minutes or more*, then signed out). The others also
+  let go of anyone they're keeping ("reconnecting…") when a `user` event says
+  that account is `banned`, or when `ready.users` doesn't list it after a
+  reconnect of their own (they missed the event).
+- **Your own `voice` echo can be late:** it answers what you sent, not what you
+  want by now (Join, then Leave or another channel, before the first answer; a
+  mute just before *Away for 5 minutes or more* ended the call). The server
+  answers in order, so every client keeps the joins and leaves it sent on this
+  connection, and works out what's still to come from the last place the server
+  told it: a join is the channel, a switch is `null` and then the channel, a
+  leave is `null`, and what changes nothing (a join of the channel you'll be in
+  by then) gets no answer. A new connection starts with nothing to wait for.
+  The same logic in all three: `web/js/voice-asks.js`, `VoiceAsks` in
+  `desktop/src/core/voice.rs` and `VoiceAsks.swift`. Then:
+  - You're in a call only when the last of them is here and it's the channel
+    you want. Anything before that would put you in a call you've left.
+  - A `null` you're waiting for isn't the server taking you out, also when you
+    want that same channel again (another channel and straight back; Join,
+    Leave, Join): the mic and a screen share stay on.
+  - A join for the channel the server already has you in (you had passed over
+    its answer, on your way to another one) isn't answered: enter the call as
+    you send it.
+  - Send `voice.state` whenever you enter a call: a mute, deafen or share since
+    that join was sent is in nothing the server has. (It tells the others only
+    when something changed.)
+  - Send a join only once you've had `ready`: before it, a Leave can't take it
+    back.
+- **A refused join** (`error` with `re: "voice.join"`; `no_channel` for a
+  channel archived a moment ago) is the only answer to that join, and it leaves
+  you where you were. So take that join out of what you sent, and only that
+  one: the answers to the others are still coming, and a switch that was
+  refused doesn't bring the `null` either. `no_channel` is about the first of
+  them whose channel you don't have (`channel.archived` always comes before
+  it); another code about the first one with an answer to come. Once nothing is
+  left to wait for and the channel you want is the refused one, or gone, you're
+  in the channel the server has you in: go back to it, or leave voice and close
+  the mic when there's none. Never stay on "Connecting…" with the mic open.
 - Nothing else changes: signals still go `to` a sid, the server never sees
   audio, and a resume costs one HMAC check.
 
@@ -1357,15 +1402,20 @@ audio on the web):
   10 minutes are up.
 
 ### Away for 5 minutes or more (client only)
-Since 2026-12-27, web. A page that was out of touch with the server for **5
-minutes or more** during a call, because its computer slept or its connection
-was gone, doesn't go back in by itself: nobody may be at that computer any
-more, and its microphone would be live.
+Since 2026-12-27, on computers: the web, the desktop app and the Mac app. A
+client that was out of touch with the server for **5 minutes or more** during a
+call, because its computer slept or its connection was gone, doesn't go back in
+by itself: nobody may be at that computer any more, and its microphone would be
+live.
 - Remember when the server was last heard (any frame; the heartbeat makes that
-  every 15 s at least) by a clock that goes on during sleep (web: `Date.now()`;
-  timers and `performance.now()` can stand still). Compare on every frame
-  before noting it, on a timer, and on every report from the mic, so the first
-  thing that runs after waking notices, whether the socket survived or not.
+  every 15 s at least) by the clock on the wall, which goes on during sleep
+  (web: `Date.now()`; desktop: `SystemTime`; Mac: `Date()`). Timers and
+  monotonic clocks (`performance.now()`, Rust's `Instant`) can stand still.
+  Compare on every frame before noting it, on a timer, and on every report from
+  the mic, so the first thing that runs after waking notices, whether the
+  socket survived or not. The desktop app's audio runs apart from the rest of
+  the app, so each connection's encoder also checks before it sends a frame,
+  and holds it back until the call is over.
 - 5 minutes or more: leave the call (`voice.leave` if the socket is up), close
   the mic, stop a screen share, no leave chime for yourself. Without a
   connection this happens when the 5 minutes are up, not once it's back.
@@ -1374,6 +1424,9 @@ more, and its microphone would be live.
   a voice channel, through a restart too (keep `away: true` with the
   `{channelId, at}` above, and don't look at its `at`).
 - Less than 5 minutes: exactly as in *Keeping calls across reconnects*.
+- The iPhone and iPad app has its own rule instead: off screen it leaves after a
+  minute without the server (`apple/README.md`); on screen it goes back in by
+  itself however long it took. (The web follows the rule above on phones too.)
 
 ## Updates
 

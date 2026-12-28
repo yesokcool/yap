@@ -152,7 +152,7 @@ public enum ConnectionHint: Sendable, Equatable {
 public final class VoiceController: VoiceCoordinator {
     public let engine: VoiceEngine
     /// The channel we're joining or in; survives reconnects.
-    public private(set) var wantedChannelId: String? {
+    public internal(set) var wantedChannelId: String? {
         didSet {
             guard (oldValue == nil) != (wantedChannelId == nil) else { return }
             updateBroadcastListener()
@@ -185,6 +185,8 @@ public final class VoiceController: VoiceCoordinator {
     @ObservationIgnored public var onAudioSession: ((AudioSessionEvent) -> Void)?
     /// The call ended without us asking (the channel was archived).
     @ObservationIgnored public var onEndedByServer: (() -> Void)?
+    /// Out of the call after too long out of touch (`awayLimit`): the channel, to offer Rejoin.
+    @ObservationIgnored public var onAwayTooLong: ((String) -> Void)?
     /// We joined a call or left it (`isInVoice` changed).
     @ObservationIgnored public var onInVoiceChanged: (() -> Void)?
 
@@ -211,6 +213,24 @@ public final class VoiceController: VoiceCoordinator {
     @ObservationIgnored private var watchTask: Task<Void, Never>?
     /// Seconds, monotonic (a hand-cranked clock in tests).
     @ObservationIgnored var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
+    /// Out of touch with the server for this long in a call, and it's over
+    /// here (`endIfAway`). Only the Mac: a call off screen on iPhone has its
+    /// own rules (`BackgroundCall`).
+    static var defaultAwayLimit: TimeInterval? {
+        #if os(macOS)
+        5 * 60
+        #else
+        nil
+        #endif
+    }
+    @ObservationIgnored var awayLimit = VoiceController.defaultAwayLimit
+    /// Seconds by the clock on the wall: it goes on while a Mac sleeps, `now` doesn't.
+    @ObservationIgnored var wallClock: () -> TimeInterval = { Date().timeIntervalSince1970 }
+    /// When the server was last heard, on `wallClock`.
+    @ObservationIgnored private var inTouchAt: TimeInterval = 0
+    /// The joins and leaves we've sent on this connection that the server still has to answer.
+    @ObservationIgnored private var asks = VoiceAsks()
 
     let keeper: CallKeeper
     /// The call report's notes (PROTOCOL.md › Voice › Call report).
@@ -271,6 +291,7 @@ public final class VoiceController: VoiceCoordinator {
         engine.onPeerEvent = { [weak self] sid, event in self?.notePeerEvent(sid, event) }
         engine.onStats = { [weak self] stats in self?.noteStats(stats) }
         engine.onScreenViewers = { [weak self] joined in self?.screenViewersChanged(joined: joined) }
+        engine.onPoll = { [weak self] in self?.endIfAway() }
         engine.onTalkWhileMuted = { [weak self] in self?.talkingWhileMuted() }
         engine.onPushToTalk = { [weak self] live in
             guard let self, self.settings.pushToTalkClick else { return }
@@ -401,6 +422,7 @@ public final class VoiceController: VoiceCoordinator {
 
     public func join(_ channelId: String) async {
         guard client.isConnected, wantedChannelId != channelId else { return }
+        inTouchAt = wallClock()
         wantedChannelId = channelId
         await sendJoin(channelId)
     }
@@ -425,25 +447,59 @@ public final class VoiceController: VoiceCoordinator {
         engine.setDeafened(settings.deafened)
         nudge.muted() // (a new call: its first nudge blips, muted or not yet)
         let proof = keeper.joinProof(for: channelId)
+        asks.list.append(channelId)
         client.send(.voiceJoin(channelId: channelId, muted: settings.muted || !micOK, deafened: settings.deafened,
                                resume: true, prev: proof?.prev, proof: proof?.proof, screen: sharing != nil))
+        enterIfHere()
     }
 
-    public func leave() {
+    /// Where the server last said we are.
+    private var serverPlace: VoiceState? { client.mySid.flatMap { client.sessions[$0]?.voice } }
+    /// Until the last answer is here, what it says about us is from before our last tap.
+    private var awaiting: Bool { !asks.coming(after: serverPlace?.channelId).isEmpty }
+
+    /// The server has us where we want to be, and said so while we were on our
+    /// way elsewhere: it won't say it again, so in we go.
+    private func enterIfHere() {
+        guard let sid = client.mySid, let here = serverPlace, here.channelId == wantedChannelId, here.channelId != channelId, !awaiting else { return }
+        clientVoiceChanged(VoiceChange(sid: sid, channelId: here.channelId, prev: here.prev))
+    }
+
+    public func leave() { leave(chime: true) }
+
+    private func leave(chime: Bool) {
         guard wantedChannelId != nil || channelId != nil else { return }
         // Leaving voice stops sharing and watching (PROTOCOL.md › Screen sharing).
         stopSharing(announce: false)
         stopWatching()
-        if channelId != nil { onEvent?(.left) }
+        if chime, channelId != nil { onEvent?(.left) }
         endNotes(endingReason ?? "You left.")
         joinedOnce = nil
         wantedChannelId = nil
         channelId = nil
         // A real goodbye, so nobody keeps our call waiting for us to come back.
+        asks.list.append(nil)
         client.send(.voiceLeave)
         keeper.leave()
         engine.stop()
         resetChannelBitrate()
+    }
+
+    /// Away from the call for `awayLimit` (the Mac slept, had no connection, or
+    /// both): it's over here, or Yap would go back in by itself, microphone
+    /// live, with nobody (or anybody) at the Mac. Asked by every frame from
+    /// the server and every reading of the mic, so the first thing that runs
+    /// after waking closes it.
+    @discardableResult
+    private func endIfAway() -> Bool {
+        guard let awayLimit, let channel = wantedChannelId else { return false }
+        let away = wallClock() - inTouchAt
+        if away < 0 { inTouchAt = wallClock() } // (the clock was set back)
+        guard away >= awayLimit else { return false }
+        noteEnding("This Mac was asleep, or had no connection, for 5 minutes or more.")
+        leave(chime: false) // (no blip hours later, when a laptop is opened)
+        onAwayTooLong?(channel)
+        return true
     }
 
     /// The app is quitting: say goodbye if we're in a call (others would
@@ -689,8 +745,15 @@ public final class VoiceController: VoiceCoordinator {
 
     // MARK: VoiceCoordinator
 
+    public func clientHeardServer() {
+        // (Until `ready` we aren't back yet: a call under way isn't in touch.)
+        if !endIfAway(), client.mySid != nil { inTouchAt = wallClock() }
+    }
+
     public func clientDidBecomeReady() {
+        inTouchAt = wallClock()
         engine.mySid = client.mySid
+        asks = VoiceAsks() // (the old connection's answers aren't coming any more)
         // Kept our call? Match who's back, keep waiting for who isn't.
         keeper.ready()
         guard let wanted = wantedChannelId else { return }
@@ -734,6 +797,10 @@ public final class VoiceController: VoiceCoordinator {
         resetChannelBitrate()
     }
 
+    public func clientMemberGone(_ uid: String) {
+        keeper.memberGone(uid)
+    }
+
     /// The channel we're in changed its shared quality: renegotiate every call.
     public func clientChannelChanged(_ channel: Channel) {
         guard channel.id == wantedChannelId, channel.bitrate != channelBitrate else { return }
@@ -753,14 +820,15 @@ public final class VoiceController: VoiceCoordinator {
             noteVoiceChange(change, kept: kept)
             return
         }
-        if let newChannel = change.channelId, newChannel != channelId {
+        let asked = asks.heard(from: change.previous, to: change.channelId)
+        // (Not a late answer, from before we left or picked another channel: we'd be back in that call.)
+        if let newChannel = change.channelId, newChannel != channelId, newChannel == wantedChannelId, !awaiting {
             // Our join landed: offer to everyone already there — or, if the
             // server took our resume, carry on with the connections we kept.
-            let rejoin = channelId == nil && change.previous == nil && wantedChannelId == newChannel && joinedOnce == newChannel
+            let rejoin = channelId == nil && change.previous == nil && joinedOnce == newChannel
             let newCall = joinedOnce != newChannel
             channelId = newChannel
             joinedOnce = newChannel
-            wantedChannelId = newChannel
             engine.mySid = sid
             let others = client.voiceSessions(in: newChannel).map(\.sid).filter { $0 != sid }
             let handedOver = keeper.joined(prev: change.prev, others: others)
@@ -770,14 +838,16 @@ public final class VoiceController: VoiceCoordinator {
             } else {
                 notes.note(handedOver ? "Back in the call: it was kept, nothing to reconnect" : "Back in the call as a newcomer (connecting again)")
             }
-            // Still sharing after a join that didn't carry it over: say so again.
-            if sharing != nil, client.sessions[sid]?.voice?.screen != true { sendState() }
+            // Muted, deafened or sharing changed since that join was sent: the
+            // others would go on seeing us as we were then.
+            sendState()
         } else if change.channelId == nil, let current = channelId {
             keeper.leave()
             engine.hangUpAll()
             channelId = nil
             // Not a switch we asked for (the channel was archived): we're out.
-            if wantedChannelId == current {
+            // (Tapped another one and straight back: that's the answer to the first tap.)
+            if wantedChannelId == current, !asked {
                 endNotes("The channel was archived.")
                 stopSharing(announce: false)
                 stopWatching()
@@ -789,6 +859,28 @@ public final class VoiceController: VoiceCoordinator {
                 onEndedByServer?()
             }
         }
+    }
+
+    /// No other answer to that join comes. Once the rest is answered and the
+    /// channel we want is the refused one (or gone), we're back in the one the
+    /// server still has us in, or out of voice when there's none.
+    public func clientJoinRefused(code: String) {
+        let here = serverPlace?.channelId
+        let refused = asks.refused(at: here, code: code) { client.channelsById[$0] != nil }
+        if let wanted = wantedChannelId, wanted != here, !awaiting, refused == wanted || client.channelsById[wanted] == nil {
+            guard let here else {
+                noteEnding("Yap couldn't put you in the channel (it may have been archived).")
+                leave()
+                onEndedByServer?()
+                return
+            }
+            wantedChannelId = here
+            let before = callBitrate
+            channelBitrate = client.channelsById[here]?.bitrate
+            engine.bitrate = callBitrate
+            if callBitrate != before { engine.applySettings(renegotiate: true) }
+        }
+        enterIfHere()
     }
 
     public func clientSessionLeft(sid: String) {

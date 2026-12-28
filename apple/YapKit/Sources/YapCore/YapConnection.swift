@@ -26,6 +26,8 @@ public final class YapConnection {
     }
 
     public var onOpen: (() -> Void)?
+    /// Any frame, a pong too, just before it's handled.
+    public var onHeard: (() -> Void)?
     public var onMessage: ((ServerMessage) -> Void)?
     public var onClose: ((CloseReason) -> Void)?
 
@@ -160,6 +162,11 @@ public final class YapConnection {
         lost(.lost)
     }
 
+    /// Tests: the socket dies without a word (until someone notices, what's sent is lost).
+    func dieForTesting() {
+        task?.cancel()
+    }
+
     // MARK: - Internals
 
     private func run(_ task: URLSessionWebSocketTask, gen: Int) async {
@@ -193,6 +200,7 @@ public final class YapConnection {
     }
 
     private func handle(_ text: String) {
+        onHeard?()
         if text == "pong" {
             pongAt = .now
             return

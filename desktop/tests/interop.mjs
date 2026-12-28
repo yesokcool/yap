@@ -1074,6 +1074,45 @@ async function voiceScenario(label, nativeFirst) {
 await test('voice: native joins first, web offers, native answers; audio both ways', () => voiceScenario('nativeFirst', true));
 await test('voice: web joins first, native offers, web answers; audio both ways', () => voiceScenario('webFirst', false));
 
+/** Native in Lounge with the web, connected to each other. */
+async function inLoungeWithWeb(name, extra) {
+  const n = native(name, null, ['--join-voice', 'lounge', ...extra]);
+  await n.waitFor(/voice joined lounge/);
+  if (!(await web.evaluate(() => yap.state.voiceChannel))) await web.click('button.channel.voice:has-text("Lounge")');
+  await web.waitForFunction(() => [...yap.voice.peers.values()].some((p) => p.pc.connectionState === 'connected'), null, { timeout: 20000 });
+  await n.waitFor(/peer \S+ connected/, 20000);
+  return n;
+}
+/** The web let go of everyone: nobody in its call, nobody kept as "reconnecting…". */
+const webAlone = (ms) => web.waitForFunction(() => yap.voice.peers.size === 0 && yap.state.ghosts.size === 0, null, { timeout: ms });
+
+await test('voice over for native: asleep for 5 minutes or more (not 4) it leaves by itself and offers Rejoin; banned, it leaves at once', async () => {
+  try {
+    const nap = await inLoungeWithWeb(`Nap${RUN}`, ['--duration', '20', '--sleep-at', '14:4']);
+    await nap.waitFor(/ SLEEP 4 min/, 20000);
+    await web.waitForTimeout(2000);
+    assert.equal(await web.evaluate(() => yap.voice.peers.size), 1, '4 minutes: still in the call');
+    await nap.done;
+    await webAlone(5000);
+
+    const sleeper = await inLoungeWithWeb(`Sleeper${RUN}`, ['--duration', '20', '--sleep-at', '14:300']);
+    await sleeper.waitFor(/ SLEEP 300 min/, 20000);
+    await webAlone(1500);
+    await sleeper.waitFor(/ REJOIN offered: lounge/, 1000);
+    await web.waitForTimeout(1500);
+    assert.equal(await web.evaluate(() => yap.voice.peers.size), 0, 'and not back in by itself');
+    await sleeper.done;
+
+    const troll = await inLoungeWithWeb(`Troll${RUN}`, ['--duration', '20']);
+    await admit(troll.lines.map((l) => l.match(/ACCOUNT uid=(\S+)/)?.[1]).find(Boolean), 'banned');
+    await webAlone(1500);
+    await troll.waitFor(/ status Removed/, 1500);
+    await troll.done;
+  } finally {
+    await web.evaluate(() => yap.state.voiceChannel && document.querySelector('[data-action="leave-voice"]').click());
+  }
+});
+
 // `yap --remote` (macOS, Linux): a script mutes, deafens and unmutes the
 // running app over its private socket; the web sees each in the native row's
 // flag; talking while muted gets the nudge; nothing answers once it's gone.

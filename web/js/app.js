@@ -18,7 +18,7 @@ import { postSound } from './app/uploads.js';
 import { bindUpdates, onBuild, reloadForUpdate, restoreAfterUpdate } from './app/updates.js';
 import { disableBrowserPush, pushesAnswered, syncBrowserPush } from './app/push.js';
 import { LINKABLE, boardCursors, drawBoard, hasBoard, hereLink, setView, spaceWorld, watchParty, whenPlanner } from './app/places.js';
-import { adoptResumed, bindShareDialog, onVoiceRowWheel, setVolumeFor, changeScreenShare, deferLeaveChime, dismissRejoin, dropGhost, holdGhost, inTouch, joinVoice, leaveVoice, onSound, onVoice, openVoiceMore, rejoinVoice, renderSharePanel, renderVoicePanel, stopWatchingScreen, toggleDeafen, toggleMute, toggleScreenShare, voice, watchScreen } from './app/voice-ui.js';
+import { adoptResumed, asks, bindShareDialog, onVoiceRowWheel, setVolumeFor, changeScreenShare, deferLeaveChime, dismissRejoin, dropGhost, holdGhost, inTouch, joinRefused, joinVoice, leaveVoice, onSound, onVoice, openVoiceMore, rejoinVoice, renderSharePanel, renderVoicePanel, stopWatchingScreen, toggleDeafen, toggleMute, toggleScreenShare, voice, watchScreen } from './app/voice-ui.js';
 import { bindChannelDialog, bindLinkDialog, openChannelDialog, openLinkDialog, renderChannels, renderConn, renderHeader, renderLinks, renderRequests, renderUserPanel, showVersion, startMinecraft } from './app/sidebar.js';
 import { renderJumpPill, renderMessages, renderNewPill, renderTyping, tapMessage } from './app/messages.js';
 import { addLocalNote, isQuietNow, isUnread, jumpTo, loadLatest, loadOlder, markRead, onDeleted, onEditError, onEdited, onHistory, onMessage, onPing, onSendError, onSendsLost, openAndJump, openChannel, queueSend, reading, rememberSince, resendEdits, sendOutbox, stillWaiting, updateTitle, welcomeIn } from './app/chat.js';
@@ -498,6 +498,7 @@ function handle(msg) {
       state.drafts.delete(msg.channelId);
       if (state.stagedDrafts.get(msg.channelId)?.url) URL.revokeObjectURL(state.stagedDrafts.get(msg.channelId).url);
       state.stagedDrafts.delete(msg.channelId);
+      if (state.hangNow?.channelId === msg.channelId) renderHangs(); // (no Join voice for one that's gone)
       return renderChannels();
     case 'voice': return onVoice(msg);
     case 'emoji':
@@ -525,6 +526,7 @@ function handle(msg) {
       if (msg.re === 'unread.counts') return onUnreadCountsError(msg);
       if (msg.re === 'invite.resetMain') state.resettingMain = false;
       if (msg.re === 'channel.create') state.awaitingChannel = null;
+      if (msg.re === 'voice.join') joinRefused(msg.code);
       if (msg.re === 'account.pin') {
         $('pin-error').textContent = msg.message;
         $('pin-error').hidden = false;
@@ -596,6 +598,7 @@ function onReady(msg) {
   if (me && (me.name !== settings.name || me.color !== settings.color)) save({ name: me.name, color: me.color });
   if (state.status === 'offline') callNote('Connected to Yap again');
   state.sid = msg.sid;
+  asks.clear(); // (the old connection's answers aren't coming any more)
   voice.mySid = msg.sid;
   state.resumeKey = msg.resumeKey ?? null;
   state.status = 'online';
@@ -625,11 +628,12 @@ function onReady(msg) {
     }
     for (const s of sessions) adoptResumed(s);
     // Don't wait for apps that never resume (they hung up when their own socket
-    // dropped), nor for anyone already back with a plain join.
+    // dropped), nor for anyone already back with a plain join, nor for anyone
+    // banned while we were away (they aren't in `users` any more).
     for (const sid of [...state.ghosts.keys()]) {
       const ghost = state.sessions.get(sid);
       const back = [...state.sessions.values()].some((s) => s.uid === ghost?.uid && s.client !== 'obs' && !state.ghosts.has(s.sid) && s.voice?.channelId === ghost?.voice?.channelId);
-      if (!ghost?.voice?.resume || back) {
+      if (!ghost?.voice?.resume || back || !state.users.has(ghost.uid)) {
         dropGhost(sid, { quiet: true });
         if (!back && ghost?.client !== 'obs') deferLeaveChime(ghost?.uid); // lost, not left: no chimes if they're back within 5 s (none for an OBS link)
       }
@@ -658,6 +662,7 @@ function onReady(msg) {
     if (state.view === 'draw') drawBoard?.open();
     if (state.view === 'when') whenPlanner?.open();
   }
+  if (state.view !== 'draw' && drawBoard?.unsent.size) drawBoard.open(); // you went somewhere else, but the old connection may have lost a line you drew
   watchParty.onReady(); // what's on + back into the audience (the video itself never stopped)
   if (state.voiceWanted) {
     const wanted = state.voiceWanted;

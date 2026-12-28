@@ -118,6 +118,18 @@ and one after the other (`web/js/app/voice-ui.js` › Away too long). To test it
 move the page's `Date.now` on by the length of the sleep: that's all a page
 sees of one.
 
+The apps do the same with their own wall clock:
+- **Desktop:** `net::LastHeard` (`desktop/src/net.rs`), because Rust's `Instant`
+  stands still in sleep on macOS and Linux. The core compares every tick and
+  before noting a server event (`end_if_away`), and `run_encoder` holds the
+  mic's frames back until the core has noticed. Tests move the clock on with
+  `LastHeard::sleep`; in headless mode it's `--sleep-at S:MIN`.
+- **Mac:** `VoiceController.endIfAway` with `Date()`, on every frame and every
+  25 ms mic-level reading. Tests move an injected `wallClock`.
+
+What the server said just before the sleep can still arrive after it: PROTOCOL.md
+› Voice, "Your own `voice` echo can be late".
+
 ### Never silently lose the mic
 Browsers drop audio without telling the page: a mic is unplugged or another
 app grabs it (the track ends), the system default device changes (the old

@@ -39,7 +39,8 @@ function hourLabel(h) {
 export class WhenPlanner {
   /**
    * @param {HTMLElement} el
-   * @param {{ send: (m: object) => void, me: () => string, users: () => Map<string, {name: string, color: string}>,
+   * (`tell` says so when there's no connection, and answers whether it went.)
+   * @param {{ send: (m: object) => void, tell: (m: object) => boolean, me: () => string, users: () => Map<string, {name: string, color: string}>,
    *   hangs: () => {id: string, at: number, title: string, channelId: string|null, uid: string}[], canCancel: (h: object) => boolean,
    *   voiceChannels: () => {id: string, name: string}[] }} host
    */
@@ -98,10 +99,11 @@ export class WhenPlanner {
     return set;
   }
 
+  /** Your hours from now on (offline they stay as they were: nothing would send them later). */
   commit(set) {
+    if (!this.host.tell({ t: 'when.set', slots: [...set] })) return;
     this.people.set(this.host.me(), set);
     if (!set.size) this.people.delete(this.host.me());
-    this.host.send({ t: 'when.set', slots: [...set] });
   }
 
   bind() {
@@ -158,7 +160,8 @@ export class WhenPlanner {
       const form = e.target;
       const title = form.title.value.trim();
       if (!title) return;
-      this.host.send({ t: 'hang.set', at: this.planning, title, ...(form.channel.value ? { channelId: form.channel.value } : {}) });
+      // (Offline the form stays open, with what you typed.)
+      if (!this.host.tell({ t: 'hang.set', at: this.planning, title, ...(form.channel.value ? { channelId: form.channel.value } : {}) })) return;
       this.planning = null;
       this.planDraft = null;
       this.picked = null;
@@ -181,7 +184,7 @@ export class WhenPlanner {
       }
       if (what === 'cancel-hang') {
         const hang = this.host.hangs().find((h) => h.id === b.dataset.id);
-        if (hang) confirmSheet({ title: `Cancel “${hang.title}”?`, text: 'Everyone sees it’s off.', ok: 'Cancel it', cancel: 'Keep it', danger: true }).then((yes) => yes && this.host.send({ t: 'hang.cancel', id: hang.id }));
+        if (hang) confirmSheet({ title: `Cancel “${hang.title}”?`, text: 'Everyone sees it’s off.', ok: 'Cancel it', cancel: 'Keep it', danger: true }).then((yes) => yes && this.host.tell({ t: 'hang.cancel', id: hang.id }));
         return;
       }
       if (what === 'night') {

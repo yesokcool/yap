@@ -27,6 +27,7 @@ pub mod sdp;
 use crate::audio::{AudioEngine, AudioFrame, FRAME};
 use crate::screen::{EncodedAudio, EncodedVideo, Screen};
 use crate::http::IceServer;
+use crate::net::LastHeard;
 use crate::protocol::{CandidateJson, SdpJson, SignalData};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -181,6 +182,8 @@ pub struct VoiceSettings {
     pub bitrate: AtomicU32,
     /// The share's sound volume per sharer (sid → 0–1), for when their sound track arrives.
     pub screen_volumes: Mutex<HashMap<String, f32>>,
+    /// When the server was last heard: too long ago and nobody hears us (the call is about to end).
+    heard: Arc<LastHeard>,
 }
 
 /// The mixer's name for a sharer's screen sound (their voice is just their sid).
@@ -237,7 +240,7 @@ pub struct VoiceEngine {
 }
 
 impl VoiceEngine {
-    pub fn new(audio: Arc<AudioEngine>, screen: Arc<Screen>, bitrate: u32, signal_out: mpsc::UnboundedSender<(u64, SignalData)>, events: mpsc::UnboundedSender<VoiceEvent>) -> Self {
+    pub fn new(audio: Arc<AudioEngine>, screen: Arc<Screen>, heard: Arc<LastHeard>, bitrate: u32, signal_out: mpsc::UnboundedSender<(u64, SignalData)>, events: mpsc::UnboundedSender<VoiceEvent>) -> Self {
         Self {
             my_sid: String::new(),
             ice: Arc::new(Mutex::new(Ice { servers: Vec::new(), relay_only: false, fetched_at: None, fetch: None })),
@@ -247,7 +250,7 @@ impl VoiceEngine {
             outbox: HashMap::new(),
             audio,
             screen,
-            settings: Arc::new(VoiceSettings { bitrate: AtomicU32::new(bitrate), screen_volumes: Mutex::new(HashMap::new()) }),
+            settings: Arc::new(VoiceSettings { bitrate: AtomicU32::new(bitrate), screen_volumes: Mutex::new(HashMap::new()), heard }),
             signal_out,
             events,
         }
@@ -1583,7 +1586,8 @@ async fn run_encoder(
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
             Err(broadcast::error::RecvError::Closed) => return,
         };
-        if !cfg.connected.load(Ordering::Relaxed) {
+        // (The first sound after a long sleep: the core hasn't ended the call yet.)
+        if !cfg.connected.load(Ordering::Relaxed) || settings.heard.too_long_ago() {
             continue;
         }
         // We send them at most what they asked to receive (their maxaveragebitrate).
@@ -1703,5 +1707,55 @@ mod tests {
         assert_eq!(names(&put_before(&red_opus, "audio/opus", "audio/red").unwrap()), [OPUS_PT, RED_PT, 13]);
         assert_eq!(put_before(&red_opus, "audio/red", "audio/opus"), None, "RED already leads");
         assert_eq!(put_before(&red_opus[2..], "audio/red", "audio/opus"), None, "no RED: plain Opus, as negotiated");
+    }
+
+    /// Two engines in a call with each other. After 5 minutes without a word
+    /// from the server (by the clock on the wall: a sleep) nothing from the mic
+    /// goes out, even before the core has ended the call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_sound_after_a_long_sleep_stays_here() {
+        let engine = |sid: &str| {
+            let (signals, signal_rx) = mpsc::unbounded_channel();
+            let (events, event_rx) = mpsc::unbounded_channel();
+            let heard = Arc::new(LastHeard::new());
+            let mut e = VoiceEngine::new(AudioEngine::new(Arc::new(|| {})), Screen::new(), heard.clone(), 64_000, signals, events);
+            e.set_my_sid(sid.into());
+            (e, heard, signal_rx, event_rx)
+        };
+        let (mut ada, heard, mut from_ada, _ada_events) = engine("ada");
+        let (mut ben, _, mut from_ben, _ben_events) = engine("ben");
+        ada.audio.start_input(crate::audio::InputSource::Silence).unwrap();
+        ada.enter(&["ben".into()], |_| 1.0);
+        let sent = ada.peer("ben").unwrap();
+        let relay = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some((_, data)) = from_ada.recv() => ben.handle_signal("ada", data, 1.0),
+                    Some((_, data)) = from_ben.recv() => ada.handle_signal("ben", data, 1.0),
+                }
+            }
+        });
+        let packets = || sent.packets_sent.load(Ordering::Relaxed);
+        let more_than = async |n: u64| {
+            // (Up to 30 s: on a very busy computer connecting can take over 10.)
+            for _ in 0..1200 {
+                if packets() > n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("no more than {n} packets sent");
+        };
+        more_than(20).await;
+        heard.sleep(Duration::from_secs(240));
+        more_than(packets() + 5).await;
+        heard.sleep(Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(40)).await; // (one already on its way)
+        let before = packets();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(packets(), before);
+        heard.now();
+        more_than(before + 5).await;
+        relay.abort();
     }
 }

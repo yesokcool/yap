@@ -427,7 +427,7 @@ struct HangNotice98: View {
                     }
                 }
                 Spacer(minLength: 4)
-                if let channel = hang.channelId, model.voice.wantedChannelId != channel {
+                if let channel = hang.channelId, client.channelsById[channel] != nil, model.voice.wantedChannelId != channel {
                     Button("Join Voice") {
                         Task { await model.voice.join(channel) }
                         client.hangStarting = nil

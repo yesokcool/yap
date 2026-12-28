@@ -8,8 +8,11 @@
 //! messages are handled in `msg`, commands in `cmds`, and `vault`, `search`
 //! and `voice` hold those parts of the core.
 
+#[cfg(test)]
+mod call_tests;
 mod cmd;
 mod cmds;
+mod edits;
 mod health;
 pub mod links;
 mod model;
@@ -19,6 +22,9 @@ pub mod report;
 mod resume;
 mod screen;
 mod search;
+#[cfg(test)]
+mod server_tests;
+mod strokes;
 mod text;
 mod vault;
 mod voice;
@@ -65,6 +71,8 @@ pub struct Shared {
     pub screen: Arc<crate::screen::Screen>,
     /// The call report: the call we're in (or the last one), and the last three kept.
     pub calls: Mutex<report::Calls>,
+    /// When we were last in touch with the server (`Core::end_if_away`).
+    pub heard: Arc<net::LastHeard>,
 }
 
 impl Shared {
@@ -89,6 +97,7 @@ impl Shared {
             screen,
             calls: Mutex::new(report::Calls::load(Some(report::reports_path(&config_path)))),
             config_path,
+            heard: Arc::new(net::LastHeard::new()),
         });
         shared.apply_gate();
         shared
@@ -177,7 +186,7 @@ pub fn start_with_done(
     let _ = *START;
     let (voice_tx, voice_rx) = mpsc::unbounded_channel();
     let bitrate = shared.model.lock().config.bitrate;
-    let voice = VoiceEngine::new(shared.audio.clone(), shared.screen.clone(), bitrate, signal_tx, voice_tx);
+    let voice = VoiceEngine::new(shared.audio.clone(), shared.screen.clone(), shared.heard.clone(), bitrate, signal_tx, voice_tx);
     let (share_tx, share_rx) = mpsc::unbounded_channel();
     shared.screen.share.set_events(share_tx);
     // The mute and deafen keys (Settings › Voice) toggle like the buttons.
@@ -214,6 +223,7 @@ pub fn start_with_done(
         leave_chimes: HashMap::new(),
         handover_check: None,
         rejoining: false,
+        asks: voice::VoiceAsks::default(),
         hint_track: HashMap::new(),
         own: OwnTrack::default(),
         last_hints: None,
@@ -228,6 +238,9 @@ pub fn start_with_done(
         debug_fail: std::env::var("YAP_DEBUG_AUDIO_FAIL").ok().filter(|_| cfg!(debug_assertions)),
         seal_wait: None,
         outbox: outbox::Outbox::default(),
+        edits: edits::Edits::default(),
+        unsent: strokes::Unsent::default(),
+        chat_showing: true,
     };
     tokio::spawn(async move {
         core.run(cmd_rx).await;
@@ -275,6 +288,8 @@ struct Core {
     handover_check: Option<(Instant, Vec<String>)>,
     /// Coming back into voice after a drop: no join blip for ourselves.
     rejoining: bool,
+    /// The joins and leaves we've sent on this connection that the server still has to answer.
+    asks: voice::VoiceAsks,
     /// Connection hints' numbers, per connection.
     hint_track: HashMap<u64, HintTrack>,
     /// Your own connection (what the others report losing of your voice).
@@ -299,6 +314,12 @@ struct Core {
     seal_wait: Option<vault::SealWait>,
     /// Our sends the server hasn't taken yet (refusals, `slow_down` retries).
     outbox: outbox::Outbox,
+    /// Our edits the server hasn't answered yet (they go again after a reconnect).
+    edits: edits::Edits,
+    /// Our lines on Draw the server may not have (they go again after a reconnect).
+    unsent: strokes::Unsent,
+    /// Whether you were looking at the open channel at the last tick (`Model::chat_showing`).
+    chat_showing: bool,
 }
 
 async fn recv_opt<T>(rx: &mut Option<mpsc::UnboundedReceiver<T>>) -> Option<T> {
@@ -373,10 +394,10 @@ impl Core {
     }
 
     /// A `send` frame, through the outbox (`outbox.rs`): now, or when its turn
-    /// comes after a `slow_down`. `restore`: the text to give back if it's refused;
-    /// `again_on_reconnect`: it has a grey copy that goes again after a reconnect.
-    fn send_message(&mut self, nonce: String, frame: serde_json::Value, restore: Option<outbox::Restore>, again_on_reconnect: bool) {
-        if self.outbox.add(nonce.clone(), frame.clone(), restore, again_on_reconnect) && !self.send(frame) {
+    /// comes after a `slow_down`, and again after a reconnect until it's taken.
+    /// `restore`: the text to give back if it's refused.
+    fn send_message(&mut self, nonce: String, frame: serde_json::Value, restore: Option<outbox::Restore>) {
+        if self.outbox.add(nonce.clone(), frame.clone(), restore) && !self.send(frame) {
             self.outbox.unsent(&nonce);
         }
     }
@@ -389,6 +410,46 @@ impl Core {
                 self.outbox.unsent(&nonce);
             }
         }
+    }
+
+    /// Lines on Draw going out again after a reconnect (`strokes.rs`).
+    fn tick_strokes(&mut self) {
+        while let Some(due) = self.unsent.due(Instant::now()) {
+            match due {
+                strokes::Due::Stroke(s, pg) => {
+                    if !self.send(out::draw_stroke(&s, pg)) {
+                        self.unsent.failed(&s.id);
+                    }
+                }
+                strokes::Due::Ask => {
+                    self.send(out::draw_state());
+                }
+            }
+        }
+    }
+
+    /// The chat is showing again after Draw, Space or a screen (also one that
+    /// ended by itself): what came to the open channel meanwhile is new ("New
+    /// since …", which moves there from an earlier time), and now read.
+    fn tick_reading(&mut self) {
+        let mut m = self.shared.model.lock();
+        let showing = m.chat_showing();
+        if std::mem::replace(&mut self.chat_showing, showing) == showing || !showing {
+            return;
+        }
+        let id = m.config.channel.clone();
+        let mark = m.config.last_read.get(&id).copied().unwrap_or(0);
+        let fresh_mark = mark > 0 && m.channel(&id).and_then(|c| c.last_message_at).is_some_and(|t| t > mark);
+        if fresh_mark {
+            m.read_marks.insert(id.clone(), mark);
+        }
+        m.mark_read(&id, None);
+        drop(m);
+        // Where the first unread message is, like opening a channel.
+        if fresh_mark {
+            self.send(out::unread_counts(&HashMap::from([(id, mark)])));
+        }
+        self.repaint();
     }
 
     /// `error {re: "send"}`: about our oldest unanswered send. True when there's
@@ -416,6 +477,26 @@ impl Core {
             }
             None => false,
         }
+    }
+
+    /// `error {re: "edit"}`: the message shows what it says on the server again, and a
+    /// quiet line in the channel has what you wrote (like the web). False: not one we wait for.
+    fn edit_refused(&mut self, id: Option<&str>, code: &str, message: &str) -> bool {
+        let Some(edit) = self.edits.refused(id) else { return false };
+        let why = match code {
+            "no_message" => "Your edit wasn't saved: the message was deleted.".to_string(),
+            "edited" => "Your edit wasn't saved: the message was changed somewhere else meanwhile.".to_string(),
+            _ => format!("Your edit wasn't saved. {message}"),
+        };
+        let text = if code == "no_message" { String::new() } else { format!(" You wrote: {}", plain_emojis(&edit.text)) };
+        let mut m = self.shared.model.lock();
+        let shown = m.history.get_mut(&edit.channel_id).and_then(|h| h.messages.iter_mut().find(|x| x.id == edit.id));
+        if let Some(msg) = shown.filter(|x| x.body == edit.body) {
+            (msg.body, msg.edited_at) = edit.before;
+        }
+        m.toast(why.clone());
+        m.add_local_note(LocalNote { key: format!("edit:{}", edit.id), channel_id: edit.channel_id, ts: now_ms(), icon: "pencil", bold: why, color: None, text });
+        true
     }
 
     async fn run(mut self, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
@@ -513,7 +594,12 @@ impl Core {
     }
 
     async fn on_net(&mut self, ev: NetEvent) {
+        // (Asked before it's noted, or the first frame after a sleep hides the gap.)
+        if !self.end_if_away() && matches!(ev, NetEvent::Msg(_) | NetEvent::Pong) && self.shared.model.lock().status == Status::Online {
+            self.shared.heard.now();
+        }
         match ev {
+            NetEvent::Pong => {}
             NetEvent::Open => {
                 self.online = true;
                 let hello = {
@@ -533,9 +619,12 @@ impl Core {
                     None => self.set_status(Status::SignIn, ""),
                 }
             }
-            NetEvent::Closed { unauthorized, reason } => {
+            NetEvent::Closed { unauthorized, signed_out, reason } => {
                 let was_online = self.online;
                 self.online = false;
+                if unauthorized || signed_out {
+                    self.end_call("signed out"); // (not a call to keep)
+                }
                 self.on_disconnect();
                 let (failures, has_token) = {
                     let mut m = self.shared.model.lock();
@@ -665,8 +754,11 @@ impl Core {
     }
 
     fn on_tick(&mut self) {
+        self.end_if_away();
         self.tick_screen();
         self.tick_outbox();
+        self.tick_strokes();
+        self.tick_reading();
         self.tick_resume();
         self.check_sealed();
         self.tick_health();

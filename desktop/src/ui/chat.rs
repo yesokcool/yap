@@ -253,6 +253,23 @@ impl<T> Drafts<T> {
         self.channel = to.to_string();
         true
     }
+
+    /// What couldn't be sent goes back in its channel's tray. False if
+    /// something else is in there by now (that stays).
+    pub fn give_back(&mut self, channel: &str, item: T, staged: &mut Option<T>) -> bool {
+        if channel != self.channel {
+            let free = !self.staged.contains_key(channel);
+            if free {
+                self.staged.insert(channel.to_string(), item);
+            }
+            return free;
+        }
+        let free = staged.is_none();
+        if free {
+            *staged = Some(item);
+        }
+        free
+    }
 }
 
 pub fn chat(app: &mut App, ui: &mut egui::Ui, m: &Model, p: &Pal, acts: &mut Vec<Act>) {
@@ -1200,10 +1217,19 @@ pub struct Editing {
 
 /// Messages the server refused (too long, the replied-to message is gone…):
 /// their text goes back into their channel's message box, if that's empty,
-/// so nothing typed is lost.
+/// so nothing typed is lost. A picture that couldn't go goes back in the tray
+/// the same way, with the reply it was.
 fn restore_refused(app: &mut App, m: &Model, acts: &mut Vec<Act>) {
-    if m.composer_restore.is_empty() {
+    if m.composer_restore.is_empty() && m.picture_restore.is_empty() {
         return;
+    }
+    for back in &m.picture_restore {
+        let picture = app.staged_picture(back.picked.clone(), back.full);
+        let here = app.drafts.give_back(&back.channel, picture, &mut app.staged) && back.channel == app.drafts.channel;
+        if here && app.editing.is_none() && app.replying.is_none() {
+            let answers = m.history.get(&back.channel).and_then(|h| h.messages.iter().find(|x| Some(&x.id) == back.reply_to.as_ref()));
+            app.replying = answers.map(|x| content::Replying { id: x.id.clone(), uid: x.uid.clone(), channel: x.channel_id.clone() });
+        }
     }
     for (channel, text) in &m.composer_restore {
         let text = crate::core::plain_emojis(text);
@@ -1219,7 +1245,7 @@ fn restore_refused(app: &mut App, m: &Model, acts: &mut Vec<Act>) {
             *slot = text;
         }
     }
-    acts.push(Act::ClearRestored(m.composer_restore.len()));
+    acts.push(Act::ClearRestored { texts: m.composer_restore.len(), pictures: m.picture_restore.len() });
 }
 
 /// Put one of our messages in the composer to edit it (an encrypted note:
@@ -1363,7 +1389,7 @@ pub fn send_message(app: &mut App, ui: &egui::Ui, m: &Model, acts: &mut Vec<Act>
                 super::gifs::report_share(m, &gif.slug, &query);
                 acts.push(Act::Cmd(Cmd::SendGif { gif, caption, reply_to }));
             }
-            super::Staged::Picture { slot, .. } => acts.push(Act::Cmd(Cmd::SendStagedPicture { slot, caption, reply_to })),
+            super::Staged::Picture { bytes, full, slot, .. } => acts.push(Act::Cmd(Cmd::SendStagedPicture { picked: bytes, full, slot, caption, reply_to })),
         }
         app.composer.clear();
         ui.ctx().memory_mut(|mem| mem.request_focus(id));
@@ -1555,6 +1581,22 @@ mod draft_tests {
         // Sent in general meanwhile (the box emptied): nothing comes back there.
         d.switch("general", &mut composer, &mut tray);
         assert_eq!((composer.as_str(), tray), ("", None));
+    }
+
+    #[test]
+    fn a_picture_that_couldnt_go_is_back_in_its_channels_tray() {
+        let mut d: Drafts<&str> = Drafts::default();
+        let (mut composer, mut tray) = (String::new(), None);
+        d.switch("general", &mut composer, &mut tray);
+        assert!(d.give_back("general", "pic", &mut tray));
+        assert_eq!(tray, Some("pic"));
+        assert!(!d.give_back("general", "older", &mut tray), "the one there stays");
+        assert_eq!(tray, Some("pic"));
+        // Sent in games, and we've gone elsewhere since: it waits there.
+        assert!(d.give_back("games", "map", &mut tray));
+        assert!(!d.give_back("games", "older", &mut tray));
+        d.switch("games", &mut composer, &mut tray);
+        assert_eq!(tray, Some("map"));
     }
 
     #[test]

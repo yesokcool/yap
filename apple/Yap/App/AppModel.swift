@@ -186,7 +186,7 @@ final class AppModel {
     var doodleTarget: Message?
     /// What's typed and unsent in each channel (it waits while you're elsewhere).
     @ObservationIgnored var drafts = ChannelDrafts()
-    /// "You were in Lounge." [Rejoin] after a relaunch mid-call.
+    /// "You were in Lounge." [Rejoin] after a relaunch mid-call, or too long away from it (the Mac).
     let rejoinOffer = RejoinOffer()
     /// Unread mentions on the app icon (iPhone) or the Dock icon (Mac).
     @ObservationIgnored let mentionBadge = MentionBadge()
@@ -251,6 +251,7 @@ final class AppModel {
         voice.onAudioSession = { [weak self] event in self?.callWatch?.audio(event) }
         voice.onEndedByServer = { [weak self] in self?.callWatch?.endedByServer() }
         rejoinOffer.currentCall = { [weak voice] in voice?.wantedChannelId }
+        voice.onAwayTooLong = { [weak self] channelId in self?.rejoinOffer.offerAfterAway(channelId) }
         voice.onInVoiceChanged = { [weak self] in
             self?.rejoinOffer.callChanged()
             self?.callWatch?.callChanged()
@@ -491,6 +492,7 @@ final class AppModel {
             jump = nil
             searchRequest = nil
         }
+        if case .blocked = phase { rejoinOffer.forget() } // (banned: no call to go back to)
         if phase == .online {
             if config == nil { refreshConfig() }
             warmSounds()

@@ -655,6 +655,9 @@ pub enum ServerMsg {
         message: String,
         #[serde(default)]
         re: Option<String>,
+        /// The message an `edit` was about (older servers don't say).
+        #[serde(default)]
+        id: Option<String>,
     },
     #[serde(rename = "history")]
     History {
@@ -1255,8 +1258,9 @@ pub mod out {
     pub fn delete_with_blobs(id: &str, blobs: &[String]) -> Value {
         json!({ "t": "delete", "id": id, "blobs": blobs })
     }
-    pub fn edit(id: &str, body: &str) -> Value {
-        json!({ "t": "edit", "id": id, "body": body })
+    /// `was`: the `editedAt` of the text it replaces (0: never edited).
+    pub fn edit(id: &str, body: &str, was: i64) -> Value {
+        json!({ "t": "edit", "id": id, "body": body, "was": was })
     }
     pub fn invite_create(label: &str) -> Value {
         json!({ "t": "invite.create", "label": label })

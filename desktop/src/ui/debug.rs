@@ -142,7 +142,7 @@ impl App {
             // "You were in <the first voice channel>." as if Yap had just restarted out of a call.
             Some("rejoin") if m.status == Status::Online => {
                 if let Some(c) = m.channels.iter().find(|c| c.is_voice()) {
-                    self.rejoin = Some(crate::config::LastCall { server: m.config.server.clone(), channel: c.id.clone(), at: core::now_ms() });
+                    self.rejoin = Some(crate::config::LastCall { server: m.config.server.clone(), channel: c.id.clone(), at: core::now_ms(), away: false });
                     self.debug_open = None;
                 }
             }

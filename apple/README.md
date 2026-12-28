@@ -20,7 +20,7 @@ app and a native macOS app from the same code. The wire protocol is
 | `Yap/Views/`, `Yap/Components/` | The screens and their **Windows 98** building blocks (`Views/Voice/TalkCues98`: the tooltip, the warning line and the volume badge round 10 added). |
 | `YapKit/` | Local Swift package, everything that isn't a view. |
 | `YapKit/Sources/YapCore` | Protocol models and frames, `YapConnection` (WebSocket + heartbeat + backoff + network changes), `SendLine` (sends the server turns away), `YapClient` (identity and all the state screens read; `YapClient+Account/Events/Messages/People/Search/Vault/Extras.swift` by topic), `Mentions` (the server's mention rule), emoji codec and catalog, message formatter, KLIPY client, Keychain, `YapLink` (links to places and channels). No WebRTC. |
-| `YapKit/Sources/YapVoice` | WebRTC mesh: `VoiceEngine` + `Peer` (perfect negotiation, Opus tuning, transmit gate, speaking levels, ICE restarts, link quality), `VoiceGate` (the transmit gate table), `VoiceHealth` (`PathWatch` ICE restart timing, `LinkQuality` "weak connection", `OwnLinkQuality` "Your connection is dropping some of your audio", `BoostLimiter`), `TalkCues` (`MutedNudge`, `PushToTalkLatch`, `ClipWatch`, `MediaDip`), `CallKeeper` (keeping calls across reconnects), `LevelMonitor` (the mic level while you're alone), `VoiceController` (join → own echo → offer, hints, the audio session, watching and sharing a screen), `MicCheck` (Hear yourself), `SyntheticAudioDevice` (fake mic for tests), `PeerStats` (one connection's `getStats()`, boiled down; never an address); the call report: `CallReport` (the notes and their text), `CallNotes` (takes them during a call) and `CallReportStore` (the last three), `CallSurroundings` (device, audio route, network kind, `MicModes`); screen sharing: `ScreenShare` (`ScreenQuality` presets, the `ScreenWatch` viewer states, `ScreenAudience` "Watching: …", H.264-first `ScreenCodecs`), `ScreenRenderer` (decoded frames → `AVSampleBufferDisplayLayer`), `ScreenFeeder` (+ `FrameRelay`, `SyntheticScreenFeeder`), `MacScreenFeeder` (ScreenCaptureKit + the system picker), `BroadcastScreenFeeder` (iPhone/iPad: the extension's pictures); `BackgroundCall` (the rules for a call off screen on iPhone) and `BackOnScreen` (back in front: when the sound is started again). |
+| `YapKit/Sources/YapVoice` | WebRTC mesh: `VoiceEngine` + `Peer` (perfect negotiation, Opus tuning, transmit gate, speaking levels, ICE restarts, link quality), `VoiceGate` (the transmit gate table), `VoiceHealth` (`PathWatch` ICE restart timing, `LinkQuality` "weak connection", `OwnLinkQuality` "Your connection is dropping some of your audio", `BoostLimiter`), `TalkCues` (`MutedNudge`, `PushToTalkLatch`, `ClipWatch`, `MediaDip`), `CallKeeper` (keeping calls across reconnects), `VoiceAsks` (which answers to our joins and leaves are still to come), `LevelMonitor` (the mic level while you're alone), `VoiceController` (join → own echo → offer, hints, the audio session, watching and sharing a screen), `MicCheck` (Hear yourself), `SyntheticAudioDevice` (fake mic for tests), `PeerStats` (one connection's `getStats()`, boiled down; never an address); the call report: `CallReport` (the notes and their text), `CallNotes` (takes them during a call) and `CallReportStore` (the last three), `CallSurroundings` (device, audio route, network kind, `MicModes`); screen sharing: `ScreenShare` (`ScreenQuality` presets, the `ScreenWatch` viewer states, `ScreenAudience` "Watching: …", H.264-first `ScreenCodecs`), `ScreenRenderer` (decoded frames → `AVSampleBufferDisplayLayer`), `ScreenFeeder` (+ `FrameRelay`, `SyntheticScreenFeeder`), `MacScreenFeeder` (ScreenCaptureKit + the system picker), `BroadcastScreenFeeder` (iPhone/iPad: the extension's pictures); `BackgroundCall` (the rules for a call off screen on iPhone) and `BackOnScreen` (back in front: when the sound is started again). |
 | `YapKit/Sources/YapScreenLink` | The extension ↔ app link: a Unix domain socket in the App Group's container, the framing (`ScreenLinkWire`), both ends, and `FrameScaler` (VideoToolbox). No WebRTC. |
 | `Tools/` | `web-voice-peer.mjs` + `run-voice-interop.sh` (voice interop test), `seed-demo.mjs` (screenshot data), `make-icons.swift` (every raster icon, app + web: the pixel speech bubble on teal). |
 
@@ -396,6 +396,20 @@ The app's `TalkCuesAppTests`: the spec's words, the row's "60%" / muted
 glyph and Ctrl/⌘ + scroll's 5 % steps, and the call bar's "You're muted" /
 "Live — tap to stop".
 
+`CallEndsTests` (iOS simulator, two people on synthetic mics, against the dev
+server; skipped without `YAP_TEST_URL` and `YAP_TEST_ADMIN`, passed with the
+`TEST_RUNNER_` prefix as `Tools/run-voice-interop.sh` does; skipped in that
+run, where the web peer would play its scenarios with them): banned or signed
+out in a call, while reconnecting, and with an old invite link, a reconnect
+refused for another reason, and leaving right after Join: the mic closes and
+stays closed, and the friend doesn't keep the call, also when both were
+reconnecting. With the Mac's limit and its clock
+moved on (no Mac really sleeps): 5 minutes away ends the call with the
+connection still up or without one, under 5 minutes keeps it, and so does a
+long call that hears from the server. `AwayTests`:
+the same rule without a server (the first frame, the mic's next reading, a
+share stopping, a clock set back).
+
 The security review (2026-10-24) added `HostileInputTests` (what another
 member or a hostile server can send never traps: an ICE candidate's
 `sdpMLineIndex` past Int32, times and counts clamped where they're decoded,
@@ -431,7 +445,8 @@ signing out forgets them), the "↓ New messages" pill (someone else's message w
 up; not mine, not a page of older ones; gone at the bottom), the icon badge's sum of the
 sidebar's mentions (a channel no longer listed counts nowhere; 99+), and "You were in
 Lounge." (offered once, within 10 minutes; kept while in a call, cleared by a leave, kept by
-quitting; hidden in a call or when the channel's gone).
+quitting; hidden in a call or when the channel's gone; after 5 minutes away, kept until it's
+answered).
 
 ## Screenshots and DEBUG launch switches
 
@@ -539,7 +554,8 @@ YAP_INVITE='http://127.0.0.1:8789/#key=testkey' YAP_LOGIN='Sam:correct-horse-582
 - **Edit your own messages:** Edit in the message's menu, or ↑ in an empty
   composer on the Mac. The text comes into the composer (custom emoji as
   `:name:`); Send saves (`edit`), Cancel/Esc puts your draft back. Edited
-  messages say "(edited)" (`editedAt`, live via `edited`).
+  messages say "(edited)" (`editedAt`, live via `edited`). One the server
+  never answered goes again after a reconnect (`EditLine`).
 - **Pictures:** Photos on iPhone; a file, ⌘V or the picture button on the
   Mac. Nothing goes out when picked: a GIF or picture waits in a tray above
   the composer (thumbnail, × or Esc to drop) and what you type is its
@@ -1196,6 +1212,19 @@ The web's features from the same round, in the app's words:
   (`CallWatch`) already covers Yap being stopped off screen: if that note
   came, no bar; if it's still waiting to come (Yap back within 40 s), it's
   taken back and the bar says it instead.
+- **Away from a call for 5 minutes or more (the Mac)** (PROTOCOL.md › Away
+  for 5 minutes or more): a Mac that slept or had no connection that long
+  doesn't go back in by itself. `VoiceController.endIfAway` compares the
+  clock on the wall (`wallClock`; monotonic clocks stand still in sleep) with
+  when the server was last heard, on every frame before it's handled
+  (`YapConnection.onHeard`) and before every reading of the mic's level
+  (25 ms, `VoiceEngine.onPoll`), so whatever runs first after waking ends the
+  call: mic closed, share stopped, no blip. The same bar then offers Rejoin
+  once Yap is connected, with no 10 minutes: it stays until Rejoin, × or
+  joining a voice channel, also after quitting. `awayLimit` is nil on iPhone
+  and iPad: off screen `BackgroundCall` leaves after a minute without the
+  server, and on screen the call is still picked up again however long it
+  took.
 - **Mic volume** (Settings › Voice › Mic & output), where the device lets
   an app set it: the WebRTC SDK has no hook on the send path (see Known
   gaps), so this is the mic's own level, not a gain in Yap's audio. iPhone
@@ -1287,6 +1316,10 @@ estimator sends probe padding through an audio-only call. Video keeps it.
   doesn't close it; an offer with a new DTLS fingerprint is a fresh start.
   A lost connection's leave chime waits 5 s, and neither chime plays if
   they're back. Leaving, signing out and quitting send `voice.leave` first.
+  Banned, turned away or signed out in a call (told so, closed with 4001 or
+  4003, or any `error` to the `hello` on coming back): out of it at once, mic
+  closed, no Rejoin. Someone banned while we keep their connection is let go
+  when their `user` event says so, or when `ready` no longer lists them.
   Apps that don't resume (desktop 0.8.0) still work: they hang up and
   rejoin as before (measured: back in ~0.7 s, no chimes on our side).
 - **ICE restarts** (`PathWatch`): when the path dies (Wi-Fi → cellular, a

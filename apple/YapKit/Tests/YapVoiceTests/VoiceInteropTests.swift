@@ -19,6 +19,8 @@ import Testing
 enum VoiceTestEnv {
     static let env = ProcessInfo.processInfo.environment
     static var configured: Bool { env["YAP_PEER_STATUS"] != nil && env["YAP_TEST_URL"] != nil }
+    /// A dev server and no web peer (it would play its scenarios with the wrong people): `CallEndsTests`.
+    static var serverConfigured: Bool { env["YAP_TEST_URL"] != nil && env["YAP_TEST_ADMIN"] != nil && env["YAP_PEER_STATUS"] == nil }
     static var redundancy: Bool { env["YAP_RED"] != "0" }
     static var impair: String { env["YAP_IMPAIR"].flatMap { $0.isEmpty ? nil : $0 } ?? "none" }
     static var measureSeconds: Double { env["YAP_MEASURE_SECONDS"].flatMap(Double.init) ?? 6 }

@@ -3,6 +3,7 @@
 // WebRTC side is ../voice.js.
 
 import { SCREEN_QUALITY, Voice } from '../voice.js';
+import { VoiceAsks } from '../voice-asks.js';
 import { settings, save, api } from '../settings.js';
 import { sounds, playChime, playClip, stopClips } from '../sounds.js';
 import { icon } from '../icons.js';
@@ -148,6 +149,38 @@ function endIfAway() {
   return true;
 }
 
+/** The joins and leaves we've sent on this connection that the server still has to answer (onReady: none). */
+export const asks = new VoiceAsks();
+/** Us in voice, as the server last told it. */
+const myVoice = () => state.sessions.get(state.sid)?.voice ?? null;
+/** Until the last answer is here, what the server says about us is from before our last click. */
+const awaiting = () => asks.coming(myVoice()?.channelId ?? null).length > 0;
+
+/** It has us where we want to be, and said so while we were on our way elsewhere: it won't say it again, so in we go. */
+function enterIfHere() {
+  const here = myVoice();
+  if (!here || here.channelId !== state.voiceWanted || here.channelId === state.voiceChannel || awaiting()) return;
+  onVoice({ ...here, sid: state.sid });
+}
+
+/**
+ * The server refused a join (its `error`): no other answer to that one comes. Once the rest is
+ * answered and the channel we want is the refused one (or gone), we're back in the one the server
+ * still has us in, or out of voice when there's none.
+ */
+export function joinRefused(code) {
+  const here = myVoice()?.channelId ?? null;
+  const refused = asks.refused(here, code, state.channels);
+  const wanted = state.voiceWanted;
+  if (wanted && wanted !== here && !awaiting() && (refused === wanted || !state.channels.has(wanted))) {
+    if (!here) return leaveVoice("Yap couldn't put you in the channel (it may have been archived)");
+    state.voiceWanted = here;
+    voice.setChannelBitrate(state.channels.get(here)?.bitrate ?? null);
+    renderAll();
+  }
+  enterIfHere();
+}
+
 export function onVoice(msg) {
   if (msg.sid === state.staleSid) return; // our own old session going (see onReady): no chime, no "reconnecting…"
   const session = state.sessions.get(msg.sid);
@@ -165,9 +198,10 @@ export function onVoice(msg) {
   if (!msg.screen && state.screenSid === msg.sid && !(msg.lost && wasResumable)) sharerStopped();
 
   if (msg.sid === state.sid) {
-    if (msg.channelId && msg.channelId !== state.voiceChannel) {
+    const asked = asks.heard(prev, msg.channelId);
+    // (Not a late answer, from before we left or picked another channel: we'd be back in that call.)
+    if (msg.channelId && msg.channelId !== state.voiceChannel && msg.channelId === state.voiceWanted && !awaiting()) {
       state.voiceChannel = msg.channelId;
-      state.voiceWanted = msg.channelId;
       const others = [...state.sessions.values()]
         .filter((s) => s.sid !== state.sid && s.sid !== state.staleSid && s.sid !== state.resume?.sid && s.voice?.channelId === msg.channelId && !state.ghosts.has(s.sid))
         .map((s) => s.sid);
@@ -188,11 +222,13 @@ export function onVoice(msg) {
       callJoined(msg.channelId, others, { handover });
       startStats();
       noteCall();
+      sendVoiceState(); // (muted or deafened since that join was sent: the others would go on seeing you as you were then)
     } else if (!msg.channelId && state.voiceChannel) {
       voice.hangupAll();
       state.voiceChannel = null;
       // Not a switch we asked for (e.g. the channel was archived): we're out.
-      if (state.voiceWanted === prev) {
+      // (Clicked another one and straight back to this one: that's the answer to the first click.)
+      if (state.voiceWanted === prev && !asked) {
         state.voiceWanted = null;
         forgetCall();
         callEnded('Yap took you out of the channel (it may have been archived)');
@@ -443,16 +479,20 @@ export async function joinVoice(channelId, { back = false } = {}) {
     console.warn('voice setup failed', err);
   }
   if (state.voiceWanted !== channelId) return; // changed their mind meanwhile
+  if (state.status !== 'online') return; // the connection went meanwhile: onReady joins again (sent before it, Leave couldn't take this join back)
   voice.setMuted(settings.muted, { joined: true });
   voice.setDeafened(settings.deafened);
   // `resume`: we keep calls across reconnects. `prev`/`proof`: this join continues our call from before the reconnect.
   // `screen`: still sharing (back after a reconnect, or moving to another channel: it goes on there, like the desktop app).
   const resume = state.resume && state.resume.channelId === channelId ? state.resume : null;
+  asks.list.push(channelId);
+  const { muted, deafened } = voiceNow();
   conn.send({
-    t: 'voice.join', channelId, muted: settings.muted || !voice.micOk, deafened: settings.deafened, resume: true,
+    t: 'voice.join', channelId, muted, deafened, resume: true,
     ...(resume ? { prev: resume.sid, proof: resume.key } : {}),
     ...(voice.screenStream ? { screen: true } : {}),
   });
+  enterIfHere();
 }
 
 /**
@@ -460,20 +500,23 @@ export async function joinVoice(channelId, { back = false } = {}) {
  * it. `away`: this page was away from it for too long, so Rejoin is offered.
  */
 export function leaveVoice(why = 'you left', { away = false } = {}) {
+  forgetCall(); // (also when it ended here before: away for too long, then found signed out)
   if (!state.voiceWanted) return;
   const channelId = state.voiceWanted;
   state.voiceWanted = null;
   state.voiceChannel = null;
   state.rejoining = false;
   clearInterval(awayTimer);
-  forgetCall();
   if (away) {
     state.rejoin = { channelId, at: Date.now(), away: true };
     writeCallNote();
   }
   endResume();
   for (const sid of [...state.ghosts.keys()]) dropGhost(sid, { quiet: true });
-  if (state.status === 'online') conn?.send({ t: 'voice.leave' });
+  if (state.status === 'online') {
+    asks.list.push(null);
+    conn?.send({ t: 'voice.leave' });
+  }
   callEnded(why);
   stopClips();
   soundboard?.render();
@@ -512,10 +555,11 @@ function applyVoiceToggles() {
   renderUserPanel();
 }
 
+/** How the others should see us (the mic didn't open: muted). */
+const voiceNow = () => ({ muted: settings.muted || !voice.micOk, deafened: settings.deafened, screen: Boolean(voice.screenStream) });
+
 function sendVoiceState() {
-  if (state.voiceChannel) {
-    conn?.send({ t: 'voice.state', muted: settings.muted || !voice.micOk, deafened: settings.deafened, screen: Boolean(voice.screenStream) });
-  }
+  if (state.voiceChannel) conn?.send({ t: 'voice.state', ...voiceNow() });
 }
 
 // ── Lower shared media while friends talk (Settings › Voice; duck.js) ──────

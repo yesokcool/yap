@@ -14,10 +14,13 @@ extension YapClient {
             pendingHello = nil
             authError = nil
             phase = .waiting(text)
-        case let .error(code, text, re): onError(code: code, message: text, re: re)
+        case let .error(code, text, re, id):
+            if re == "edit" { editLine.dropped(id) } // (and says why, below)
+            onError(code: code, message: text, re: re)
         case let .history(channelId, messages, hasMore): onHistory(channelId, messages, hasMore)
         case let .message(m, nonce): onMessage(m, nonce: nonce)
         case let .deleted(id, channelId):
+            editLine.dropped(id)
             // Erased everywhere it's shown: the chat, pins, search results, the media shelf.
             histories[channelId]?.messages.removeAll { $0.id == id }
             pins[channelId]?.removeAll { $0.id == id }
@@ -28,6 +31,7 @@ extension YapClient {
             syncVault(wrap)
         case let .edited(id, channelId, body, editedAt, sealed):
             if sealed { sealWaiter?(id) }
+            if let next = editLine.said(id, body: body, editedAt: editedAt) { send(next) }
             guard let i = histories[channelId]?.messages.firstIndex(where: { $0.id == id }) else { return }
             histories[channelId]!.messages[i].body = body
             histories[channelId]!.messages[i].editedAt = editedAt > 0 ? editedAt : nil
@@ -85,7 +89,12 @@ extension YapClient {
                 self?.pruneTyping()
             }
         case .user(let user):
-            if user.role.isListed { users[user.id] = user } else { users.removeValue(forKey: user.id) }
+            if user.role.isListed {
+                users[user.id] = user
+            } else {
+                users.removeValue(forKey: user.id)
+                voice?.clientMemberGone(user.id)
+            }
             if user.id == uid {
                 credentials.name = user.name
                 credentials.color = user.color
@@ -283,6 +292,7 @@ extension YapClient {
         for nonce in Self.resendOrder(outbox, line: sendLine) {
             transmit(nonce)
         }
+        for edit in editLine.again { send(edit) }
         // Pins a view asked for while offline (or the open lists, fresh).
         for channelId in pinsWanted.union(pins.keys) where channelsById[channelId] != nil {
             send(.pins(channelId: channelId))
@@ -304,6 +314,10 @@ extension YapClient {
     }
 
     func onHistory(_ channelId: String, _ messages: [Message], _ hasMore: Bool) {
+        // An edit that had arrived after all (older servers don't answer its repeat).
+        for m in messages where editLine.waits(m.id) {
+            if let next = editLine.said(m.id, body: m.body, editedAt: m.editedAt) { send(next) }
+        }
         guard var history = histories[channelId] else { return }
         if history.loadingOlder {
             let known = Set(history.messages.map(\.id))

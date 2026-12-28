@@ -111,8 +111,9 @@ public enum ClientMessage: Encodable, Sendable {
     case personalPlain
     /// Their sealed versions (≤ 50 per frame), swapped in place by the server.
     case personalSeal([SealedNote])
-    /// Edit your own message's text (a GIF or picture stays).
-    case edit(id: String, body: String)
+    /// Edit your own message's text (a GIF or picture stays). `was`: the
+    /// `editedAt` of the text it replaces, 0 if never edited (`EditLine`).
+    case edit(id: String, body: String, was: Int? = nil)
     /// Personal invite links: make one (the key comes back once), list, revoke.
     case inviteCreate(label: String)
     case inviteList
@@ -302,9 +303,10 @@ public enum ClientMessage: Encodable, Sendable {
             if let wrap { try c.encode(wrap, forKey: "wrap") } else { try c.encodeNil(forKey: "wrap") }
         case let .emojiDelete(id), let .inviteRevoke(id), let .linkRemove(id), let .accountRevoke(id):
             try c.encode(id, forKey: "id")
-        case let .edit(id, body):
+        case let .edit(id, body, was):
             try c.encode(id, forKey: "id")
             try c.encode(body, forKey: "body")
+            try c.encodeIfPresent(was, forKey: "was")
         case let .inviteCreate(label):
             try c.encode(label, forKey: "label")
         case let .linkAdd(name, url):
@@ -489,7 +491,8 @@ public enum ServerMessage: Sendable {
     /// Someone was let in or turned away. `user` (when let in, from newer
     /// servers): who joined, for everyone who never saw the request.
     case joinResolved(uid: String, approved: Bool, by: String, user: User? = nil)
-    case error(code: String, message: String, re: String?)
+    /// `id` (`re: "edit"`, from newer servers): the message it's about.
+    case error(code: String, message: String, re: String?, id: String? = nil)
     case history(channelId: String, messages: [Message], hasMore: Bool)
     case message(Message, nonce: String?)
     case deleted(id: String, channelId: String)
@@ -591,7 +594,7 @@ public enum ServerMessage: Sendable {
                 message = .joinResolved(uid: try str("uid"), approved: try bool("approved"), by: try optStr("by") ?? "",
                                         user: try? c.decodeIfPresent(User.self, forKey: "user"))
             case "error":
-                message = .error(code: try optStr("code") ?? "internal", message: try optStr("message") ?? "Something went wrong.", re: try optStr("re"))
+                message = .error(code: try optStr("code") ?? "internal", message: try optStr("message") ?? "Something went wrong.", re: try optStr("re"), id: try? optStr("id"))
             case "history":
                 message = .history(channelId: try str("channelId"),
                                    messages: try c.decodeIfPresent([Message].self, forKey: "messages") ?? [],

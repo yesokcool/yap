@@ -20,4 +20,9 @@ extension YapClient {
     func dropConnectionForTesting() {
         connection?.dropForTesting()
     }
+
+    /// The socket dies and nobody has noticed yet: what's sent now is lost.
+    func killConnectionForTesting() {
+        connection?.dieForTesting()
+    }
 }

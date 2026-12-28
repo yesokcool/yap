@@ -8,7 +8,7 @@ import { SpaceWorld } from '../space.js';
 import { WhenPlanner } from '../when.js';
 import { WatchParty } from '../watch.js';
 import { $, conn, isMod, state } from './state.js';
-import { avatar, toast } from './ui.js';
+import { avatar, tell, toast } from './ui.js';
 import { shareDrawing, uploadDrawing } from './uploads.js';
 import { screenView, stopWatchingScreen, voice } from './voice-ui.js';
 import { renderChannels, renderHeader, renderLinks } from './sidebar.js';
@@ -78,7 +78,7 @@ export function setView(view) {
   if (view === 'board') ensureBoardFrame();
   if (view === 'draw') {
     drawBoard ??= new DrawBoard($('draw-view'), {
-      send: (m) => conn?.send(m),
+      send: (m) => state.status === 'online' && conn.send(m), // (before `ready` the server takes nothing: draw.js keeps the stroke)
       upload: uploadDrawing,
       share: shareDrawing,
       who: (uid) => state.users.get(uid) ?? null,
@@ -106,6 +106,7 @@ export function setView(view) {
   if (view === 'when') {
     whenPlanner ??= new WhenPlanner($('when-view'), {
       send: (m) => conn?.send(m),
+      tell,
       me: () => settings.uid,
       users: () => state.users,
       // (Like the server's list: a hang drops off two hours after it started.)

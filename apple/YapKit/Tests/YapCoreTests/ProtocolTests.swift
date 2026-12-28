@@ -168,7 +168,7 @@ struct ProtocolTests {
     }
 
     @Test func errorsDecode() throws {
-        guard case let .error(code, message, re) = try ServerMessage.decode(#"{"t":"error","code":"locked","message":"Too many wrong tries. Try again in 2 min.","re":"hello"}"#) else {
+        guard case let .error(code, message, re, _) = try ServerMessage.decode(#"{"t":"error","code":"locked","message":"Too many wrong tries. Try again in 2 min.","re":"hello"}"#) else {
             Issue.record("not an error")
             return
         }

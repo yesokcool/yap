@@ -148,6 +148,8 @@ export function onDrawStroke(hub: HubHost, ws: WebSocket, me: Attachment, msg: E
   const s = cleanStroke(msg, 8000);
   if (!s) throw new ClientError('bad_stroke', 'That stroke looks broken.');
   const page = targetPage(hub, msg.pg);
+  // Sent again after a reconnect, but it had arrived and was taken off meanwhile (an undo, a clear): it stays off, for everyone.
+  if (hub.sql.exec('SELECT 1 FROM strokes WHERE id = ? AND deleted_at IS NOT NULL', s.id).toArray().length) return;
   // While people draw: the page as it was before this stroke, now and then (History).
   const last = hub.sql.exec<{ ts: number }>('SELECT ts FROM draw_versions WHERE page = ? ORDER BY ts DESC LIMIT 1', page).toArray()[0];
   if (!last || Date.now() - last.ts >= AUTO_VERSION_MS) keepVersion(hub, page, 'auto', null);

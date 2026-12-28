@@ -197,6 +197,8 @@ public final class VoiceEngine {
     @ObservationIgnored public var screenVolumes: [String: Double] = [:]
     /// Someone started (true) or stopped (false) watching our screen.
     @ObservationIgnored public var onScreenViewers: ((_ joined: Bool) -> Void)?
+    /// Before every level reading (each 25 ms, from the join until `stop()`).
+    @ObservationIgnored var onPoll: (() -> Void)?
     /// We're muted (not deafened) and talking: the level measured before the
     /// mute would open the gate, or push to talk is pressed. Called on every
     /// level reading while it lasts and on each press; the controller keeps
@@ -725,6 +727,8 @@ public final class VoiceEngine {
             levelTask = Task { [weak self] in
                 while !Task.isCancelled {
                     guard let engine = self else { return }
+                    engine.onPoll?()
+                    guard !Task.isCancelled else { return } // (it left the call)
                     await engine.pollLevels()
                     try? await Task.sleep(for: Self.levelInterval)
                 }

@@ -348,6 +348,13 @@ impl Core {
 
     /// Reopen the mic and/or speakers (the picked device, else the default).
     pub(super) async fn restart_audio(&mut self, input: bool, output: bool) {
+        let wanted = {
+            let m = self.shared.model.lock();
+            m.voice_wanted.is_some() || m.mic_test || self.hear.is_some()
+        };
+        if !wanted {
+            return; // (the call ended while the devices were looked at)
+        }
         let audio = self.shared.audio.clone();
         if input && audio.input_running() {
             audio.stop_input();

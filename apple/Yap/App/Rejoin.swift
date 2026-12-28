@@ -6,11 +6,15 @@ import YapVoice
 
 /// The call Yap was last in, kept on the device while you're in it, so a
 /// relaunch can offer it back: "You were in Lounge." [Rejoin] [×]. iOS
-/// stopping Yap, a crash, quitting mid-call. Never a join by itself.
+/// stopping Yap, a crash, quitting mid-call. Never a join by itself. The same
+/// offer when this Mac was away from its call for too long (`away`).
 struct LastCall: Codable, Equatable {
     var channelId: String
     /// When we were last seen in it (refreshed while the call runs).
     var at: Date
+    /// Asleep or without a connection for 5 minutes or more in the call: the
+    /// offer stays until you answer it (nobody may be at the Mac for hours yet).
+    var away: Bool?
 
     /// How long after the call it's still worth offering.
     static let offerFor: TimeInterval = 10 * 60
@@ -19,13 +23,15 @@ struct LastCall: Codable, Equatable {
 
     /// A launch: the call to offer, if it was recent enough.
     static func offer(_ last: LastCall?, now: Date) -> LastCall? {
+        if last?.away == true { return last }
         guard let last, now.timeIntervalSince(last.at) <= offerFor, now >= last.at.addingTimeInterval(-60) else { return nil }
         return last
     }
 
-    /// The bar shows: we're not in a call and the channel is still a voice channel.
-    func shows(inVoice: Bool, channel: Channel?, now: Date) -> Bool {
-        !inVoice && channel?.kind == .voice && now.timeIntervalSince(at) <= Self.offerFor
+    /// The bar shows: we're not in a call and the channel is still a voice
+    /// channel (after being away: once we're connected again).
+    func shows(inVoice: Bool, channel: Channel?, now: Date, online: Bool = true) -> Bool {
+        !inVoice && channel?.kind == .voice && (away == true ? online : now.timeIntervalSince(at) <= Self.offerFor)
     }
 
     /// When the bar goes by itself.
@@ -68,8 +74,9 @@ final class RejoinOffer {
     init(store: LastCallStore = LastCallStore(), now: Date = Date()) {
         self.store = store
         // A launch takes the record: it's offered once, never on the launch after.
+        // (After being away it stays there until it's answered.)
         call = LastCall.offer(store.load(), now: now)
-        store.clear()
+        if call?.away != true { store.clear() }
         armExpiry()
     }
 
@@ -96,8 +103,17 @@ final class RejoinOffer {
         }
     }
 
+    /// Out of the call after too long away from it (`VoiceController.onAwayTooLong`).
+    func offerAfterAway(_ channelId: String) {
+        dismiss()
+        let last = LastCall(channelId: channelId, at: Date(), away: true)
+        call = last
+        store.save(last)
+    }
+
     /// × (or the call came back some other way).
     func dismiss() {
+        if call?.away == true { store.clear() }
         call = nil
         expiry?.cancel()
         expiry = nil
@@ -120,7 +136,7 @@ final class RejoinOffer {
     #endif
 
     private func armExpiry() {
-        guard let call else { return }
+        guard let call, call.away != true else { return }
         expiry = Task { [weak self] in
             try? await Task.sleep(for: .seconds(max(0, call.expires.timeIntervalSinceNow)))
             guard !Task.isCancelled else { return }

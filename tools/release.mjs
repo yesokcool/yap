@@ -61,7 +61,7 @@ for (const c of commits.reverse()) {
   const into = type === 'feat' ? features : fixes;
   const friendly = changelogLines(c.body);
   if (friendly.length) into.push(...friendly);
-  else if (!/^Merge /.test(c.subject) && !QUIET.includes(type)) {
+  else if (!/^merge[ :]/i.test(c.subject) && !QUIET.includes(type)) {
     const text = c.subject.replace(/^\w+(?:\([^)]*\))?!?:\s*/, '');
     into.push(LABELS[scope] ? LABELS[scope] + text : text.charAt(0).toUpperCase() + text.slice(1));
   }

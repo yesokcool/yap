@@ -422,7 +422,7 @@ pub fn places(app: &mut App, ui: &mut egui::Ui, m: &Model, p: &Pal, acts: &mut V
 #[derive(Clone, Copy, PartialEq)]
 enum Bar {
     Hang,
-    /// "You were in Lounge." after a restart out of a call.
+    /// "You were in Lounge." after a restart out of a call, or too long away from one.
     Rejoin,
     Offline,
     SigninAlert,
@@ -458,11 +458,11 @@ fn bars_now(app: &App, m: &Model) -> Vec<Bar> {
     order.into_iter().filter(on).collect()
 }
 
-/// The call Yap was in before it restarted (`App::rejoin`), while it's still
-/// worth offering: connected, not in voice, the channel still there, under 10
-/// minutes ago. (channel id, name.)
+/// The call Yap was in before it restarted (`App::rejoin`) or was away from
+/// for too long, while it's still worth offering: connected, not in voice, the
+/// channel still there, under 10 minutes ago (unless `away`). (channel id, name.)
 pub fn rejoin_offer(app: &App, m: &Model) -> Option<(String, String)> {
-    let call = app.rejoin.as_ref()?;
+    let call = app.rejoin.as_ref().or(m.config.last_call.as_ref().filter(|c| c.away))?;
     if m.status != Status::Online || m.voice_wanted.is_some() || !call.offer(&m.config.server, crate::core::now_ms()) {
         return None;
     }
@@ -470,12 +470,15 @@ pub fn rejoin_offer(app: &App, m: &Model) -> Option<(String, String)> {
 }
 
 /// Once the call can't be offered any more (you joined voice, it's too old,
-/// you're on another server), it's gone for good this run.
+/// you're on another server, or signed out), it's gone for good this run.
 pub fn settle_rejoin(app: &mut App, m: &Model, ctx: &egui::Context) {
     let Some(call) = &app.rejoin else { return };
     let now = crate::core::now_ms();
-    if m.voice_wanted.is_some() || !call.offer(&m.config.server, now) {
+    if m.voice_wanted.is_some() || matches!(m.status, Status::SignIn | Status::Removed) || !call.offer(&m.config.server, now) {
         app.rejoin = None;
+        return;
+    }
+    if call.away {
         return;
     }
     // Gone on time even if nothing else repaints.
@@ -961,6 +964,59 @@ pub fn channel_start(app: &mut App, ui: &mut egui::Ui, m: &Model, channel: &crat
 #[cfg(test)]
 mod row_tests {
     use super::*;
+
+    /// "You were in Lounge." over the chat: 10 minutes after a restart, without
+    /// end when you were away, never for whoever signs in next. (No window.)
+    #[test]
+    fn the_call_you_were_in_is_offered() {
+        let now = crate::core::now_ms();
+        let old = now - 2 * crate::config::REJOIN_MS;
+        let call = |at: i64, away: bool| crate::config::LastCall { server: "http://127.0.0.1:9".into(), channel: "lounge".into(), at, away };
+        let ctx = egui::Context::default();
+        let start = |last_call: Option<crate::config::LastCall>| {
+            let config = crate::config::Config { server: "http://127.0.0.1:9".into(), last_call, ..Default::default() };
+            let path = std::env::temp_dir().join(format!("yap-rejoin-test-{}", crate::config::random_u32())).join("config.json");
+            let shared = crate::core::Shared::new(config, path, std::sync::Arc::new(|| {}));
+            {
+                let mut m = shared.model.lock();
+                m.status = Status::Online;
+                m.channels = vec![serde_json::from_str(r#"{"id":"lounge","name":"Lounge","kind":"voice","position":0}"#).unwrap()];
+            }
+            let app = App::new(&ctx, shared.clone(), tokio::sync::mpsc::unbounded_channel().0, tokio::runtime::Runtime::new().unwrap(), std::sync::mpsc::channel().1);
+            (app, shared)
+        };
+        let offered = |app: &mut App, m: &Model| {
+            settle_rejoin(app, m, &ctx);
+            rejoin_offer(app, m).is_some()
+        };
+
+        // Away while Yap was running, and after a restart: hours later too.
+        let (mut app, shared) = start(None);
+        assert!(!offered(&mut app, &shared.model.lock()));
+        shared.model.lock().config.last_call = Some(call(old, true));
+        assert!(offered(&mut app, &shared.model.lock()));
+        let (mut app, shared) = start(Some(call(old, true)));
+        assert!(offered(&mut app, &shared.model.lock()));
+        // A call you left without a goodbye: only after a restart, and only for 10 minutes.
+        let (mut app, shared) = start(Some(call(old, false)));
+        assert!(!offered(&mut app, &shared.model.lock()));
+
+        for away in [true, false] {
+            let (mut app, shared) = start(Some(call(now, away)));
+            assert!(offered(&mut app, &shared.model.lock()));
+            // In a voice channel: not now, nor (once the core has noted that call) after it.
+            shared.model.lock().voice_wanted = Some("lounge".into());
+            assert!(!offered(&mut app, &shared.model.lock()));
+
+            // Signed out as Yap started: the core forgets it, and so does the bar.
+            let (mut app, shared) = start(Some(call(now, away)));
+            shared.model.lock().forget_call();
+            shared.model.lock().status = Status::SignIn;
+            assert!(!offered(&mut app, &shared.model.lock()));
+            shared.model.lock().status = Status::Online;
+            assert!(!offered(&mut app, &shared.model.lock()), "someone else, signed in");
+        }
+    }
 
     #[test]
     fn your_volume_on_the_row() {

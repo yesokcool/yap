@@ -360,7 +360,10 @@ couldn't be). Notes go out as `e1:` bodies (text, GIF or
 - **Edit your messages:** the pencil in the hover toolbar, or ↑ in an empty
   message box (your last one); Enter saves, Esc cancels and gives your draft
   back. The message being edited is marked with a dotted focus box and
-  brought into view. Edited messages say "(edited)".
+  brought into view. Edited messages say "(edited)". An edit without an
+  answer when the connection goes is sent again after the reconnect, with
+  the `editedAt` it replaces (`core/edits.rs`); one that can't be saved says
+  so in the channel, with what you wrote, like the web.
 - **Pictures:** attach (the picture button), paste (Cmd/Ctrl+V with a picture
   on the clipboard) or drop one on the window. **Preview before sending:** it
   waits in a tray above the message box with a thumbnail and ×; whatever you
@@ -376,7 +379,8 @@ couldn't be). Notes go out as `e1:` bodies (text, GIF or
   sharpest version that fits (any size / 92, 3072 / 90, 2048 / 88, 1600 / 82).
   Small GIFs (≤ 1.9 MB) always go as they are, still animated. The tray says
   the size: "47 KB, compressed" / "1.2 MB, original". Then it's uploaded to `POST /api/image?sid=&ut=` — every upload (pictures, emojis)
-  carries `ready.uploadToken` as `ut`. Pictures show at most 360 px; click one
+  carries `ready.uploadToken` as `ut`. If that fails, the picture is back in
+  the tray, with its caption and what it answers. Pictures show at most 360 px; click one
   to open it full size. GIFs from the picker wait in the same tray.
 - **Invites:** Settings › Invite makes personal links (`invite.create`; the
   link is shown once, with Copy), lists them (`invites`) and turns them off
@@ -657,7 +661,9 @@ couldn't be). Notes go out as `e1:` bodies (text, GIF or
   restarts (no gap, no chimes), **"You were in Lounge. [Rejoin]"** after the
   app restarts out of a call (an update, a crash, a quit: the call is kept in
   the settings file while you're in it, and leaving it yourself clears it),
-  for 10 minutes, until you join voice or dismiss it; never a join by itself, a quiet word next to someone when their
+  for 10 minutes, until you join voice or dismiss it; never a join by itself
+  (the same after 5 minutes or more asleep or without a connection in a call:
+  the app leaves it, and that offer stays until you answer it), a quiet word next to someone when their
   connection is off (*weak connection*, *needs the voice relay* /
   *can't connect*, *reconnecting…*), and one about your own: "Your
   connection is dropping some of your audio" in the voice panel when most
@@ -829,7 +835,8 @@ couldn't be). Notes go out as `e1:` bodies (text, GIF or
     away message, the soundboard in a call, Copy a link to what's open); ↑/↓, Enter, Esc; the last row
     always searches messages.
   - **Since you left:** opening a channel you hadn't read (or coming back after
-    a restart) draws a quiet "New since 9:41 PM" line above the first new
+    a restart, or to the chat from Draw, Space or a screen you watched: nothing
+    is read while one of them covers it) draws a quiet "New since 9:41 PM" line above the first new
     message — found with `unread.counts` when it's further back than a page —
     and an "↑ Jump to first unread" pill while that line is off screen.
     **Catch up** (sidebar, only while something is unread) lists those
@@ -1038,6 +1045,8 @@ ch m while away`) (they log `POLL`, `ROLL`, `SOUND`, `AWAY`, `HANG`,
 the WAV mic against what the bot hears; the stats line then adds `aec=` AEC3's
 delay estimate, `erle=`, `realigned=`, `owed=`), `--speakers` (real output device),
 `--drop-socket-at S[,S…]` (drop the socket then: the call is kept across it),
+`--sleep-at S:MIN` (act as if the computer had slept MIN minutes then: 5 or
+more in a call and it's out of it, with a `REJOIN offered: <channel>` line),
 `--hear-yourself out.wav` (once in voice, run Hear yourself and save what came
 out of the codec), `--share-screen [smooth|sharp|max]` (once in voice, share a
 synthetic test pattern — 1280 × 720, colour bars, a moving square, a frame
@@ -1144,6 +1153,9 @@ and with `YAP_IMPAIR=loss5` it says so (`HINT self dropping`);
 `YAP_REMOTE` path): mute, status, deafen and unmute answer in words and the
 web's row shows each flag, talking while muted gets the nudge, an unknown
 command is refused and nothing answers once the app quits;
+native 4 minutes "asleep" in the call (`--sleep-at`) stays in it, 300 minutes
+and the web sees it leave at once, for good, with Rejoin offered; banned
+(through the admin API), it's gone from the web's call at once;
 an OBS link (the web's `/obs` page, listen-only) in native's call with its
 account (the web user) in it too: native connects to it and it hears native,
 with no join or leave chime for it (the `CHIME` lines are the web user's:
@@ -1374,10 +1386,22 @@ test pattern), `headless.rs`.
   reconnects): a dropped socket keeps every connection, queues their
   signals and rejoins with `prev` + `proof`; people whose socket dropped
   stay "reconnecting…" up to 30 s; chimes wait 5 s; quitting sends
-  `voice.leave`. Apps that don't resume (desktop 0.8.0 and older) are
+  `voice.leave`. Banned, turned away or signed out (also when the app only
+  finds out as it reconnects), you're out of the call at once: the mic closes
+  and nothing offers it again; someone else's kept connection goes when they're
+  banned (or aren't a member any more once you're back). Hide my IP refusing a
+  join (no relay) while you're in a call, or coming back to one, ends that call
+  the same way. Apps that don't resume (desktop 0.8.0 and older) are
   handled the old way. A dead path restarts ICE (impolite after 3.5 s
   `disconnected`, polite after 10 s, `/api/ice` fetched again, re-gathering
   on fresh sockets; rebuilt after three tries).
+- Away for 5 minutes or more in a call (PROTOCOL.md › Voice): asleep, without a
+  connection, or both, by the clock on the wall (`net::LastHeard`; an `Instant`
+  stands still in sleep). The core asks every tick and before noting anything
+  the server says (`end_if_away`), and each connection's encoder before sending
+  a frame, so nothing from the mic goes out before the core has noticed. Then
+  it leaves without a chime, the mic closes, a screen share stops, and
+  `Config::last_call` is kept with `away` for the Rejoin bar.
 - The mic and speakers follow the system default (checked every 2 s in a
   call), come back to a picked device when it's plugged in again, and are
   reopened after a stream error or a 2 s stall. 5 s of digital silence
@@ -1483,7 +1507,9 @@ Windows yet (a named pipe would do; its global keys see everything there).
   with a friend on the web and both talking at once: they shouldn't hear
   themselves, and you shouldn't cut out much; switching the output device
   mid-call; turning it off and on mid-call), a Wi-Fi ↔ cellular handover mid-call (ICE restart), a laptop
-  sleeping in a call, calls with friends on CGNAT/cellular with and without
+  sleeping in a call (a minute: back in by itself; over 5 minutes: out of it,
+  the mic light off, "You were in …" with Rejoin; the tests only move the
+  app's clock on), calls with friends on CGNAT/cellular with and without
   the relay, someone at 200 % (the limiter), and a deploy mid-call with web,
   iPhone and desktop people in it.
 

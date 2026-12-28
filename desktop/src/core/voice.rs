@@ -185,9 +185,11 @@ impl Core {
         let mut m = self.shared.model.lock();
         let sounds = m.config.sounds;
         if me {
-            if let Some(ch) = channel_id.clone().filter(|c| Some(c) != m.voice_channel.as_ref()) {
+            let asked = self.asks.heard(prev.as_deref(), channel_id.as_deref());
+            // (Not the late answer to a join you've left meanwhile, or left for another channel: you'd be back in that call.)
+            let late = !self.asks.coming(channel_id.as_deref()).is_empty() || m.voice_wanted != channel_id;
+            if let Some(ch) = channel_id.clone().filter(|c| Some(c) != m.voice_channel.as_ref() && !late) {
                 m.voice_channel = Some(ch.clone());
-                m.voice_wanted = Some(ch.clone());
                 let others: Vec<String> = m
                     .sessions
                     .values()
@@ -228,14 +230,13 @@ impl Core {
                 self.end_resume();
                 self.emit(CoreEvent::VoiceJoined { channel: ch });
                 self.shared.apply_gate();
-                // Still sharing after a fresh join (the call couldn't be kept): say so again.
-                if !handed_over && self.shared.screen.share.sharing() {
-                    self.send_voice_state();
-                }
+                // Muted, deafened or sharing changed since that join was sent: the others would go on seeing you as you were then.
+                self.send_voice_state();
             } else if channel_id.is_none() && m.voice_channel.is_some() {
                 m.voice_channel = None;
                 // Not a switch we asked for (e.g. the channel was archived): we're out.
-                let out_entirely = m.voice_wanted == prev;
+                // (Clicked another one and straight back to this one: that's the answer to the first click.)
+                let out_entirely = m.voice_wanted == prev && !asked;
                 if out_entirely {
                     m.voice_wanted = None;
                     m.voice_stats = None;
@@ -425,6 +426,7 @@ impl Core {
             }
             m.voice_wanted = Some(channel_id.clone());
         }
+        self.shared.heard.now();
         self.repaint();
         let (server, key) = {
             let m = self.shared.model.lock();
@@ -443,12 +445,19 @@ impl Core {
             }
             if let Some(why) = refused {
                 // Hide my IP never falls back to connecting directly: that's the very address it hides.
-                if m.voice_wanted.as_deref() == Some(channel_id.as_str()) {
+                m.toast(why.words());
+                // (Or on our way into one: a join is out, its answer still to come.)
+                let in_call = self.rejoining || m.voice_channel.is_some() || self.asks.last(server_place(&m).as_deref()).is_some();
+                let sounds = m.config.sounds;
+                if !in_call {
                     m.voice_wanted = None;
                 }
-                m.toast(why.words());
                 drop(m);
                 log::warn!("voice: not joining: {}", why.words());
+                if in_call {
+                    // Moving, or back after a reconnect: not left half in the old call, microphone open.
+                    self.call_over("Hide my IP is on, and there was no voice relay", sounds);
+                }
                 return self.repaint();
             }
         }
@@ -469,11 +478,104 @@ impl Core {
         let prev = self.resume.as_ref().filter(|r| r.channel == channel_id).map(|r| (r.sid.clone(), r.key.clone()));
         let screen = self.shared.screen.share.sharing();
         self.send(out::voice_join(&channel_id, muted, deafened, prev.as_ref().map(|(s, k)| (s.as_str(), k.as_str())), screen));
+        self.asks.0.push(Some(channel_id));
+        self.enter_if_here();
         self.repaint();
     }
 
     pub(super) fn leave_voice(&mut self) {
-        let sounds = {
+        let sounds = self.shared.model.lock().config.sounds;
+        self.out_of_voice("you left", sounds);
+    }
+
+    /// Banned, turned away or signed out (`why`: for the call report): out of
+    /// the call at once, with nothing to rejoin. (Audio goes straight between
+    /// people: it would go on without the server.)
+    pub(super) fn end_call(&mut self, why: &str) {
+        self.shared.model.lock().forget_call(); // (a call that ended before we heard: asleep for hours, then signed out)
+        if self.shared.model.lock().voice_wanted.is_none() {
+            return;
+        }
+        let sounds = self.shared.model.lock().config.sounds;
+        self.call_over(why, sounds);
+    }
+
+    /// Out of touch with Yap for 5 minutes or more in a call? Then it's over
+    /// here: this computer slept, or had no connection, and nobody may be at it
+    /// any more. "You were in …" offers to go back in, without a chime hours
+    /// later. Asked every tick and before anything the server says counts;
+    /// meanwhile nothing from the mic goes out (`run_encoder`).
+    pub(super) fn end_if_away(&mut self) -> bool {
+        if !self.shared.heard.too_long_ago() {
+            return false;
+        }
+        let Some(channel) = self.shared.model.lock().voice_wanted.clone() else { return false };
+        log::info!("asleep or without a connection for 5 minutes or more: out of the call");
+        self.call_over("this computer was asleep, or had no connection, for 5 minutes or more", false);
+        let mut m = self.shared.model.lock();
+        m.config.last_call = Some(crate::config::LastCall { server: m.config.server.clone(), channel: channel.clone(), at: now_ms(), away: true });
+        m.config_dirty = true;
+        drop(m);
+        self.emit(CoreEvent::Extra("REJOIN", format!("offered: {channel}")));
+        true
+    }
+
+    /// The server has us where we want to be, and said so while we were on our
+    /// way elsewhere: it won't say it again, so in we go.
+    fn enter_if_here(&mut self) {
+        let (sid, here) = {
+            let m = self.shared.model.lock();
+            let Some(sid) = m.sid.clone() else { return };
+            let Some(here) = m.sessions.get(&sid).and_then(|s| s.voice.clone()) else { return };
+            let place = Some(&here.channel_id);
+            if m.voice_wanted.as_ref() != place || m.voice_channel.as_ref() == place || !self.asks.coming(Some(&here.channel_id)).is_empty() {
+                return;
+            }
+            (sid, here)
+        };
+        let crate::protocol::VoiceState { channel_id, muted, deafened, screen, resume, prev } = here;
+        self.on_voice(VoiceMsg { sid, channel_id: Some(channel_id), muted, deafened, screen, resume, prev, lost: false });
+    }
+
+    /// The server refused a join (its error): no other answer to that one
+    /// comes. Once the rest is answered and the channel we want is the refused
+    /// one (or gone), we're back in the one the server still has us in, or out
+    /// of voice when there's none.
+    pub(super) fn join_refused(&mut self, code: &str) {
+        let (stuck, here, sounds) = {
+            let m = self.shared.model.lock();
+            let here = server_place(&m);
+            let refused = self.asks.refused(here.as_deref(), code, |c| m.channel(c).is_some());
+            let settled = self.asks.coming(here.as_deref()).is_empty();
+            let stuck = m.voice_wanted.as_deref().is_some_and(|w| settled && here.as_deref() != Some(w) && (refused.as_deref() == Some(w) || m.channel(w).is_none()));
+            (stuck, here, m.config.sounds)
+        };
+        if stuck {
+            if here.is_none() {
+                return self.call_over("Yap couldn't put you in the channel (it may have been archived)", sounds);
+            }
+            let mut m = self.shared.model.lock();
+            m.voice_wanted = here;
+            self.voice.settings.bitrate.store(m.voice_bitrate(), Ordering::Relaxed);
+            drop(m);
+            self.repaint();
+        }
+        self.enter_if_here();
+    }
+
+    /// Out of the call without Leave being pressed: any screen share stops too,
+    /// and the mic closes now, not after the chime.
+    fn call_over(&mut self, why: &str, sounds: bool) {
+        self.share_stop();
+        self.stop_watching();
+        self.out_of_voice(why, sounds);
+        if !self.shared.model.lock().mic_test {
+            self.shared.audio.stop_input();
+        }
+    }
+
+    fn out_of_voice(&mut self, why: &str, sounds: bool) {
+        {
             let mut m = self.shared.model.lock();
             if m.voice_wanted.is_none() {
                 return;
@@ -485,16 +587,16 @@ impl Core {
             m.hints.clear();
             m.own_weak = None;
             m.voice_stats = None;
-            m.config.sounds
-        };
+        }
         self.rejoining = false;
         self.end_resume();
-        self.call_ended("you left");
+        self.call_ended(why);
         let ghosts: Vec<String> = self.shared.model.lock().ghosts.keys().cloned().collect();
         for g in ghosts {
             self.drop_ghost(&g, true);
         }
         self.leave_chimes.clear();
+        self.asks.0.push(None);
         self.send(out::voice_leave());
         self.voice.hangup_all();
         *self.shared.voice_peers.lock() = Vec::new();
@@ -547,6 +649,72 @@ pub(super) struct VoiceMsg {
     pub lost: bool,
 }
 
+/// What we've asked of the server about our own place in voice on this
+/// connection, and it may still have to answer: a join (its channel) or a
+/// leave (None). It answers in order: a join of another channel with two
+/// places (out, then in), a leave with one, a join it refuses with an error,
+/// and what changes nothing not at all. So the answers still to come follow
+/// from the last place it told us, and until they're all here, what it says
+/// about us is from before our last click. (The web's voice-asks.js.)
+#[derive(Default)]
+pub(super) struct VoiceAsks(Vec<Option<String>>);
+
+impl VoiceAsks {
+    /// The places still to come after `place` (the last one we were told), each with how many asks it settles.
+    fn coming<'a>(&'a self, mut place: Option<&'a str>) -> Vec<(Option<&'a str>, usize)> {
+        let mut places = Vec::new();
+        for (i, to) in self.0.iter().enumerate() {
+            let to = to.as_deref();
+            if to == place {
+                continue;
+            }
+            if to.is_some() && place.is_some() {
+                places.push((None, i)); // (on the way out; the join itself is still to be answered)
+            }
+            places.push((to, i + 1));
+            place = to;
+        }
+        places
+    }
+
+    /// Where the server will have us once it's through.
+    fn last(&self, place: Option<&str>) -> Option<String> {
+        self.coming(place).last().map_or(place, |(to, _)| *to).map(str::to_owned)
+    }
+
+    /// The server moved us: did we ask for it? (What it never answered, before that, is passed over.)
+    fn heard(&mut self, from: Option<&str>, to: Option<&str>) -> bool {
+        if from == to {
+            return false;
+        }
+        let settles = self.coming(from).iter().find(|(p, _)| *p == to).map(|(_, n)| *n);
+        self.0.drain(..settles.unwrap_or(self.0.len()));
+        settles.is_some()
+    }
+
+    /// An error answered one of our joins: its channel (None: one that's settled already).
+    /// A channel that's gone doesn't `exist` for us either: its `channel.archived` came first.
+    /// With any other `code` it's about the first join that had an answer coming.
+    fn refused(&mut self, place: Option<&str>, code: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+        let i = if code == "no_channel" {
+            self.0.iter().position(|to| to.as_deref().is_some_and(|c| !exists(c)))?
+        } else {
+            self.coming(place).iter().find(|(p, _)| p.is_some())?.1 - 1
+        };
+        self.0.remove(i)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// The voice channel the server last said we're in.
+fn server_place(m: &Model) -> Option<String> {
+    let me = m.sessions.get(m.sid.as_ref()?)?;
+    me.voice.as_ref().map(|v| v.channel_id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,5 +742,52 @@ mod tests {
         let (fallback, refused) = relay_ice(failed(), false);
         assert!(refused.is_none() && !fallback.is_empty() && !crate::http::has_relay(&fallback));
         assert!(NoRelay::None.words().contains("Settings › Voice") && NoRelay::Unreachable.words().contains("Settings › Voice"));
+    }
+
+    fn asking(list: &[Option<&str>]) -> VoiceAsks {
+        VoiceAsks(list.iter().map(|to| to.map(str::to_owned)).collect())
+    }
+
+    fn coming<'a>(asks: &'a VoiceAsks, place: Option<&'a str>) -> Vec<Option<&'a str>> {
+        asks.coming(place).into_iter().map(|(to, _)| to).collect()
+    }
+
+    /// The same examples as the web's (test/voice.test.mjs).
+    #[test]
+    fn a_switch_is_answered_out_then_in_and_what_changes_nothing_not_at_all() {
+        let (lounge, den) = (Some("lounge"), Some("den"));
+        assert_eq!(coming(&asking(&[lounge]), None), [lounge]);
+        assert_eq!(coming(&asking(&[den]), lounge), [None, den]);
+        assert_eq!(coming(&asking(&[den, lounge]), lounge), [None, den, None, lounge]);
+        assert_eq!(coming(&asking(&[lounge, None, lounge]), None), [lounge, None, lounge]);
+        assert!(coming(&asking(&[lounge]), lounge).is_empty());
+        assert!(coming(&asking(&[None]), None).is_empty());
+        assert_eq!(asking(&[den, None]).last(lounge), None);
+        assert_eq!(asking(&[lounge]).last(lounge).as_deref(), lounge);
+    }
+
+    #[test]
+    fn a_refused_join_takes_only_its_own_answers_with_it() {
+        let (lounge, den, attic) = (Some("lounge"), Some("den"), Some("attic"));
+        let exists = |c: &str| c != "attic"; // (archived a moment ago)
+        // In Lounge: the attic, and straight back. It never left Lounge, so there's nothing more to come.
+        let mut back = asking(&[attic, lounge]);
+        assert_eq!(back.refused(lounge, "no_channel", exists).as_deref(), attic);
+        assert!(coming(&back, lounge).is_empty());
+        // Out of voice: the attic, then the den. The den's answer is still to come.
+        let mut later = asking(&[attic, den]);
+        assert_eq!(later.refused(None, "no_channel", exists).as_deref(), attic);
+        assert_eq!(coming(&later, None), [den]);
+        // A join that was going to be silent can be refused too: it isn't the den's.
+        let mut silent = asking(&[attic, den]);
+        assert_eq!(silent.refused(attic, "no_channel", exists).as_deref(), attic);
+        assert_eq!(coming(&silent, None), [den]);
+        // One that's settled already.
+        assert_eq!(asking(&[den]).refused(None, "no_channel", exists), None);
+        // Anything else that went wrong there: the first join with an answer to come.
+        let mut half = asking(&[lounge, None, den, lounge]);
+        assert_eq!(half.refused(lounge, "internal", exists).as_deref(), den);
+        assert_eq!(coming(&half, lounge), [None, lounge]);
+        assert_eq!(VoiceAsks::default().refused(None, "internal", exists), None);
     }
 }

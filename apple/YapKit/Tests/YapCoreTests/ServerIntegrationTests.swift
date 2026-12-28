@@ -468,6 +468,23 @@ struct ServerIntegrationTests {
         try await waitUntil("server refuses") { ben.notice?.text.contains("own messages") == true }
         #expect(!ada.edit(edited, text: "   "), "an empty edit on a text message is refused")
 
+        // Saved on a connection that had died without a word: it goes again on the next one.
+        ada.killConnectionForTesting()
+        #expect(ada.edit(original, text: "typo there \(TestServer.run)"))
+        ada.dropConnectionForTesting()
+        #expect(!ada.edit(original, text: "typo nowhere \(TestServer.run)"), "no connection: it stays in the box")
+        try await waitUntil("ben sees that one too") {
+            ben.histories["general"]?.messages.first { $0.id == original.id }?.body == "typo there \(TestServer.run)"
+        }
+
+        // Pasted text can end in an invisible U+FEFF, which the server takes off: the next edit still goes.
+        for text in ["pasted \(TestServer.run)\u{FEFF}", "pasted twice \(TestServer.run)"] {
+            #expect(ada.edit(original, text: text))
+            try await waitUntil("ben sees \(text)") {
+                ben.histories["general"]?.messages.first { $0.id == original.id }?.body == text.replacingOccurrences(of: "\u{FEFF}", with: "")
+            }
+        }
+
         // History carries editedAt.
         let (late, _) = device()
         late.logIn(name: "Rae \(TestServer.run)", pin: TestServer.password)

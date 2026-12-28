@@ -223,9 +223,11 @@ impl Core {
                 }
             }
             Cmd::Edit { id, body } => {
-                let body = body.trim_end().to_string();
-                let sealed = {
-                    // Show it right away; the server's `edited` confirms.
+                // (The server's idea of spaces includes a zero-width one: the text has to come back the same.)
+                let body = body.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}').to_string();
+                let text = body.clone();
+                let frame = {
+                    // Show it right away; the server's `edited` confirms (`edits.rs`).
                     let mut m = self.shared.model.lock();
                     let key = m.vault_key;
                     let ch = m.config.channel.clone();
@@ -249,37 +251,36 @@ impl Core {
                         }
                         body
                     };
-                    msg.body = new_body.clone();
-                    msg.edited_at = Some(now_ms());
-                    new_body
+                    let stands = (std::mem::replace(&mut msg.body, new_body.clone()), msg.edited_at.replace(now_ms()));
+                    self.edits.write(&id, &ch, new_body, text, stands)
                 };
-                self.send(out::edit(&id, &sealed));
+                if let Some(frame) = frame {
+                    self.send(frame); // (offline, or on a dead connection: `ready` sends it again)
+                }
                 self.repaint();
             }
             Cmd::SendPicture { bytes, caption } => {
                 let slot: crate::picture::PrepSlot = std::sync::Arc::new(parking_lot::Mutex::new(Some(crate::picture::prepare(&bytes, false))));
-                return Box::pin(self.on_cmd(Cmd::SendStagedPicture { slot, caption, reply_to: None })).await;
+                return Box::pin(self.on_cmd(Cmd::SendStagedPicture { picked: Arc::new(bytes), full: false, slot, caption, reply_to: None })).await;
             }
-            Cmd::SendStagedPicture { slot, caption, reply_to } => {
+            Cmd::SendStagedPicture { picked, full, slot, caption, reply_to } => {
                 let (server, key, sid, ut, channel) = {
                     let m = self.shared.model.lock();
                     (m.config.server.clone(), m.config.key.clone(), m.sid.clone(), m.upload_token.clone().unwrap_or_default(), m.config.channel.clone())
                 };
-                // (Whatever stops it, the caption goes back in the box: the message box was cleared when Send was pressed.)
+                // (Whatever stops it, the picture goes back in the tray and the caption in the
+                // message box: both were cleared when Send was pressed.)
+                let back = PictureBack { channel: channel.clone(), picked, full, reply_to: reply_to.clone() };
                 let Some(sid) = sid else {
                     let mut m = self.shared.model.lock();
                     m.toast("Not connected yet.");
-                    if !caption.trim().is_empty() {
-                        m.composer_restore.push((channel, caption));
-                    }
+                    m.give_back(back, caption);
                     drop(m);
                     return self.repaint();
                 };
                 let seal = match self.seal_for(&channel) {
                     Err(()) => {
-                        if !caption.trim().is_empty() {
-                            self.shared.model.lock().composer_restore.push((channel, caption));
-                        }
+                        self.shared.model.lock().give_back(back, caption);
                         return self.locked_toast();
                     }
                     Ok(k) => k,
@@ -306,6 +307,7 @@ impl Core {
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     };
+                    let readable = pic.is_ok();
                     let r = match pic {
                         Ok(pic) => tokio::task::spawn_blocking(move || -> Result<(String, Option<ImageRef>), String> {
                             let (w, h) = (pic.width as f32, pic.height as f32);
@@ -335,7 +337,9 @@ impl Core {
                         Err(e) => {
                             let mut m = shared.model.lock();
                             m.toast(format!("Couldn't send that picture: {e}"));
-                            if !caption_back.trim().is_empty() {
+                            if readable {
+                                m.give_back(back, caption_back);
+                            } else if !caption_back.trim().is_empty() {
                                 m.composer_restore.push((channel, caption_back));
                             }
                             drop(m);
@@ -433,8 +437,9 @@ impl Core {
                     _ => comment,
                 };
                 let nonce = crate::config::random_hex(16);
-                // (No grey copy: a bookmark that's refused just isn't saved; the error says so.)
-                self.send_message(nonce.clone(), out::send(&personal, &body, &nonce, None, Some(&id)), None, false);
+                // (No grey copy: a bookmark that's refused just isn't saved; the error says so.
+                // Offline, or on a connection that was dead already, it goes again after `ready`.)
+                self.send_message(nonce.clone(), out::send(&personal, &body, &nonce, None, Some(&id)), None);
                 self.shared.model.lock().toast(if note {
                     "Saved to your Personal space. (It's encrypted, but Yap's server can still see which message you saved.)"
                 } else {
@@ -484,7 +489,9 @@ impl Core {
                         m.draw.version += 1;
                     }
                 }
-                self.send(out::draw_stroke(&stroke, pg));
+                // (Before `ready` the server takes nothing.)
+                let went = self.shared.model.lock().status == Status::Online && self.send(out::draw_stroke(&stroke, pg));
+                self.unsent.add(stroke, pg, went, Instant::now());
                 self.repaint();
             }
             Cmd::DrawUndo => {
@@ -502,6 +509,7 @@ impl Core {
                     last
                 };
                 if let Some(id) = last {
+                    self.unsent.forget(&id);
                     self.send(out::draw_undo(&id));
                 }
                 self.repaint();
@@ -968,11 +976,14 @@ impl Core {
                     m.history.clear();
                     m.pending.clear();
                     m.composer_restore.clear();
+                    m.picture_restore.clear();
                     m.failures = 0;
                     m.voice_wanted = None;
                     m.voice_channel = None;
                 }
                 self.outbox.clear();
+                self.edits.clear();
+                self.unsent.clear();
                 self.voice.hangup_all();
                 self.shared.audio.stop();
                 self.shared.save_config();
@@ -1002,10 +1013,7 @@ impl Core {
                 self.send(out::account_pin(&password, current.as_deref()));
             }
             Cmd::SignOut => {
-                self.shared.model.lock().forget_call();
-                if self.shared.model.lock().voice_wanted.is_some() {
-                    self.leave_voice();
-                }
+                self.end_call("you left");
                 self.send(out::account_signout());
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 self.shared.store_token(None);
@@ -1017,8 +1025,11 @@ impl Core {
                     m.history.clear();
                     m.pending.clear();
                     m.composer_restore.clear();
+                    m.picture_restore.clear();
                 }
                 self.outbox.clear();
+                self.edits.clear();
+                self.unsent.clear();
                 self.connect();
             }
             Cmd::ResetPassword { uid } => {
@@ -1094,7 +1105,7 @@ impl Core {
                 }
                 let typed = format!("/poll {question} | {}", options.join(" | "));
                 let restore = super::outbox::Restore { channel: channel.clone(), text: typed };
-                self.send_message(nonce.clone(), out::send_poll(&channel, &question, &nonce, &options), Some(restore), true);
+                self.send_message(nonce.clone(), out::send_poll(&channel, &question, &nonce, &options), Some(restore));
                 self.repaint();
             }
             Cmd::PollVote { id, option } => {
@@ -1281,7 +1292,7 @@ impl Core {
             None => out::send(channel, &body, &nonce, gif.as_ref(), reply_to.as_deref()),
         };
         let restore = typed.map(|text| super::outbox::Restore { channel: channel.to_string(), text });
-        self.send_message(nonce, frame, restore, true);
+        self.send_message(nonce, frame, restore);
         self.repaint();
     }
 
@@ -1316,6 +1327,7 @@ impl Core {
         self.send(out::view(view.map(View::name)));
         match view {
             Some(View::Draw) => {
+                self.unsent.opened(Instant::now());
                 self.send(out::draw_state());
             }
             Some(View::Space) => {
@@ -1389,10 +1401,11 @@ impl Core {
         let need_load = {
             let mut m = self.shared.model.lock();
             // "New since …": remember what you'd read here, for the divider (this channel only).
+            // It moves whenever something new is here, so also for the open channel clicked from Draw or a screen.
             let unread = m.channel(&id).is_some_and(|c| m.is_unread(c) || c.id == m.config.channel && c.last_message_at > m.config.last_read.get(&c.id).copied());
             let mark = m.config.last_read.get(&id).copied().unwrap_or(0);
             m.read_marks.retain(|k, _| *k == id);
-            let fresh_mark = unread && mark > 0 && !m.read_marks.contains_key(&id);
+            let fresh_mark = unread && mark > 0;
             if fresh_mark {
                 m.read_marks.insert(id.clone(), mark);
             }

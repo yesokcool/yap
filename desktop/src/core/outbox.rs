@@ -40,8 +40,6 @@ struct Item {
     /// Not sent (or turned away): goes when it's its turn.
     waiting: bool,
     restore: Option<Restore>,
-    /// It has a grey copy on screen: after a reconnect it goes again.
-    again_on_reconnect: bool,
 }
 
 /// What became of the send an `error {re: "send"}` was about.
@@ -67,12 +65,12 @@ pub struct Outbox {
 impl Outbox {
     /// A new send. True: send it now. False: it waits its turn (we're going one
     /// at a time after a `slow_down`).
-    pub fn add(&mut self, nonce: String, frame: Value, restore: Option<Restore>, again_on_reconnect: bool) -> bool {
+    pub fn add(&mut self, nonce: String, frame: Value, restore: Option<Restore>) -> bool {
         let now = self.slow.is_none();
         if now {
             self.in_flight.push_back(nonce.clone());
         }
-        self.items.push(Item { nonce, frame, retries: 0, waiting: !now, restore, again_on_reconnect });
+        self.items.push(Item { nonce, frame, retries: 0, waiting: !now, restore });
         now
     }
 
@@ -127,12 +125,11 @@ impl Outbox {
         Some((item.nonce.clone(), item.frame.clone()))
     }
 
-    /// After a reconnect: everything with a grey copy goes again, in the order
-    /// written (all in flight now). Sends without one are forgotten.
+    /// After a reconnect: everything that wasn't taken yet goes again, in the
+    /// order written (all in flight now).
     pub fn reconnect(&mut self) -> Vec<(String, Value)> {
         self.in_flight.clear();
         self.slow = None;
-        self.items.retain(|i| i.again_on_reconnect);
         for item in &mut self.items {
             item.waiting = false;
             item.retries = 0;
@@ -165,7 +162,7 @@ mod tests {
     use serde_json::json;
 
     fn add(o: &mut Outbox, n: &str) -> bool {
-        o.add(n.into(), json!({ "t": "send", "nonce": n }), Some(Restore { channel: "c".into(), text: format!("text {n}") }), true)
+        o.add(n.into(), json!({ "t": "send", "nonce": n }), Some(Restore { channel: "c".into(), text: format!("text {n}") }))
     }
 
     #[test]
@@ -224,7 +221,7 @@ mod tests {
         let t = Instant::now();
         let mut o = Outbox::default();
         add(&mut o, "a");
-        o.add("save".into(), json!({}), None, false); // Save to Personal: no grey copy, no text
+        o.add("save".into(), json!({}), None); // Save to Personal: no grey copy, no text
         add(&mut o, "b");
         assert!(matches!(o.refused("no_message", t), Some(Refused::Failed { nonce, restore: Some(_) }) if nonce == "a"));
         assert_eq!(o.refused("too_long", t), Some(Refused::Failed { nonce: "save".into(), restore: None }));
@@ -249,12 +246,12 @@ mod tests {
         let mut o = Outbox::default();
         add(&mut o, "a");
         o.unsent("a");
-        o.add("save".into(), json!({}), None, false);
+        o.add("save".into(), json!({}), None);
         add(&mut o, "b");
         assert_eq!(o.refused("slow_down", t), Some(Refused::Retrying { nonce: "save".into(), retries: 1 }));
-        // Back: everything with a grey copy goes again, in the order written; not going slowly.
+        // Back: everything goes again, in the order written (Save to Personal too: it said "Saved"); not going slowly.
         let again: Vec<String> = o.reconnect().into_iter().map(|x| x.0).collect();
-        assert_eq!(again, ["a", "b"]);
+        assert_eq!(again, ["a", "save", "b"]);
         assert!(add(&mut o, "c"));
         o.answered("a");
         o.answered("b");

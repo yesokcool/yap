@@ -14,6 +14,7 @@ import {
   clamp,
   cleanGif,
   cleanImage,
+  cut,
   isEmoji,
   isPersonal,
   personalId,
@@ -285,7 +286,7 @@ function replyRef(hub: HubHost, id: string): ReplyRef {
     )
     .toArray()[0];
   if (!r || r.deleted_at) return { id, uid: r ? hub.canonical(r.user_id) : '', ...(r ? { channelId: r.channel_id } : {}), body: '', deleted: true };
-  const ref: ReplyRef = { id, uid: hub.canonical(r.user_id), channelId: r.channel_id, body: r.body.slice(0, 200) };
+  const ref: ReplyRef = { id, uid: hub.canonical(r.user_id), channelId: r.channel_id, body: cut(r.body, 200) };
   if (r.gif) ref.gif = true;
   if (r.image) ref.image = true;
   return ref;
@@ -500,7 +501,7 @@ export function onUnreadCounts(hub: HubHost, ws: WebSocket, me: Attachment, msg:
     }
     counts[channelId] = {
       n,
-      first: first ? { id: first.id, ts: first.ts, uid: hub.canonical(first.user_id), body: first.body.slice(0, 200) } : null,
+      first: first ? { id: first.id, ts: first.ts, uid: hub.canonical(first.user_id), body: cut(first.body, 200) } : null,
       mentions: Math.min(mentions, n),
     };
   }

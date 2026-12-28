@@ -60,7 +60,7 @@ node tools/restore.mjs <backup.json.gz> --to <url>   # disaster recovery into an
 **Untested surfaces — call out "Please test this manually":**
 - Voice across real networks (CGNAT/cellular may need TURN; tests only cover localhost).
 - Safari / iOS / Firefox voice (tests run Chromium only), output-device picking, Bluetooth headsets.
-- A laptop really asleep in a call (the tests only move the page's clock on), and what a real keyboard sends while ⌘ is down.
+- A laptop really asleep in a call, on the web, in the desktop app or in the Mac app (the tests only move the page's or the app's clock on), and what a real keyboard sends while ⌘ is down.
 - Echo cancellation / noise suppression quality (the desktop's AEC3 was only measured offline and in an echo loop: real speakers on macOS, Windows and Linux), push-to-talk feel, notifications.
 - Round 10's feel: the push-to-talk click and double-tap latch, the "You're muted" reminder with a real mic, global keys on each OS and Wayland, `yap --remote` from a Stream Deck, Ctrl/⌘+scroll on rows, Space panning on headphones, the shared-media dip, the own-connection hint on a lossy uplink.
 - RED on real lossy networks and Safari/Firefox (measured through the impairment proxy with Chromium only), the call report's clipboard on each OS, the iPhone's Mic mode picker (needs a real call on a device).

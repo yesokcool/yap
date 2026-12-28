@@ -24,6 +24,8 @@ extension VoiceEngine: CallMesh {}
 @MainActor
 protocol CallDirectory: AnyObject {
     var sessions: [String: Session] { get }
+    /// The members (nobody banned).
+    var users: [String: User] { get }
     func holdSession(_ session: Session)
     func releaseSession(_ sid: String)
 }
@@ -163,13 +165,15 @@ final class CallKeeper {
             adopt(sid: session.sid, uid: session.uid, prev: session.voice?.prev)
         }
         // Don't wait for apps that never resume (they hung up when their own
-        // socket dropped), nor for anyone already back with a plain join.
+        // socket dropped), nor for anyone already back with a plain join, nor
+        // for anyone banned meanwhile.
         for sid in Array(ghosts.keys) {
             let ghost = directory.sessions[sid]
+            let banned = directory.users[ghost?.uid ?? ""] == nil
             let back = directory.sessions.values.contains {
                 $0.sid != sid && $0.uid == ghost?.uid && ghosts[$0.sid] == nil && $0.voice?.channelId == ghost?.voice?.channelId
             }
-            if ghost?.voice?.resume != true || back {
+            if ghost?.voice?.resume != true || back || banned {
                 dropGhost(sid, quiet: true)
                 // An OBS link listens without showing up: it never chimes.
                 if !back, let uid = ghost?.uid, ghost?.isListener != true { deferLeaveChime(uid) }
@@ -275,6 +279,11 @@ final class CallKeeper {
     /// `session.leave`: close the connection, unless we're keeping it.
     func sessionLeft(_ sid: String) {
         if ghosts[sid] == nil { mesh.drop(sid) }
+    }
+
+    /// Banned while we were keeping their call: they aren't coming back to it.
+    func memberGone(_ uid: String) {
+        for sid in Array(ghosts.keys) where directory.sessions[sid]?.uid == uid { dropGhost(sid) }
     }
 
     /// A connection's state changed (nil = closed): a kept one that fails, or

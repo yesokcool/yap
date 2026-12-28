@@ -269,14 +269,23 @@ extension YapClient {
         if Vault.isEncryptedNote(message.body) {
             guard case .note(var note) = openNote(message.body) else { return false }
             if body.isBlank, note.gif == nil, note.image == nil { return false }
-            if body == note.text { return true }
+            if body == note.text, !editLine.waits(message.id) { return true }
             note.text = body
             guard let sealed = seal(note) else { return false }
-            return send(.edit(id: message.id, body: sealed))
+            return save(message, body: sealed)
         }
         if body.isBlank, message.gif == nil, message.image == nil { return false }
-        if body == message.body { return true }
-        return send(.edit(id: message.id, body: body))
+        if body == message.body, !editLine.waits(message.id) { return true }
+        return save(message, body: body)
+    }
+
+    /// Off it goes; without an answer by the time the connection goes, again
+    /// after it (`EditLine`). False when there's no connection to begin with.
+    private func save(_ message: Message, body: String) -> Bool {
+        guard connection?.isOpen == true else { return false }
+        let now = histories[message.channelId]?.messages.first { $0.id == message.id } ?? message
+        if let edit = editLine.wrote(message.id, body: body, was: now.editedAt) { send(edit) }
+        return true
     }
 
     /// The text to put in the composer when editing (an encrypted note's
@@ -296,10 +305,12 @@ extension YapClient {
 
     /// Typed text as it goes out: trailing whitespace dropped (leading
     /// spaces may be indentation), custom `:name:` emoji encoded.
+    /// All the server would drop itself (its `\s` has the invisible U+FEFF
+    /// too): an edit's text has to come back the same (`EditLine`).
     func outgoing(_ text: String) -> String {
-        var trimmed = text
-        while let last = trimmed.last, last.isWhitespace { trimmed.removeLast() }
-        return EmojiCodec.encode(trimmed, custom: emojisByName, tone: emojiTone)
+        var trimmed = text.unicodeScalars
+        while let last = trimmed.last, last.properties.isWhitespace || last == "\u{FEFF}" { trimmed.removeLast() }
+        return EmojiCodec.encode(String(trimmed), custom: emojisByName, tone: emojiTone)
     }
 
     public func pending(in channelId: String) -> [Message] {

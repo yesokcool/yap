@@ -1,6 +1,6 @@
 // Watch together (PROTOCOL.md › Watch together): one shared YouTube player.
 import type { Attachment } from './attachment';
-import { ClientError, YOUTUBE_ID_RE } from './validate';
+import { ClientError, YOUTUBE_ID_RE, cut } from './validate';
 import type { ClientMessage, WatchState } from './protocol';
 import type { HubHost } from './hub-host';
 
@@ -29,7 +29,7 @@ async function youtubeTitle(id: string): Promise<string | null> {
     const res = await fetch(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${id}`)}`, { signal: AbortSignal.timeout(4000) });
     if (!res.ok) return null;
     const body = (await res.json()) as { title?: string };
-    return typeof body.title === 'string' ? body.title.slice(0, 200) : null;
+    return typeof body.title === 'string' ? cut(body.title, 200) : null;
   } catch {
     return null;
   }

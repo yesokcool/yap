@@ -34,6 +34,8 @@ pub struct Args {
     pub mute_after: Option<f64>,
     /// Drop the socket at these times (s) — the call should survive each.
     pub drop_socket_at: Vec<f64>,
+    /// The clock on the wall moves on by this many minutes at this time (s), as over a sleep.
+    pub sleep_at: Option<(f64, f64)>,
     /// Once in voice: Hear yourself, saving the codec's output here.
     pub hear_yourself: Option<String>,
     /// Write the call report here at the end (the call is over by then: "you quit Yap").
@@ -274,6 +276,7 @@ async fn run_async(args: Args) -> i32 {
     let mut last_picture: Option<String> = None;
     let mut muted_once = false;
     let mut drops = args.drop_socket_at.clone();
+    let mut sleep_at = args.sleep_at;
     let mut hear = args.hear_yourself.clone();
     let mut expect_seen = false;
     let mut messages_seen = 0usize;
@@ -689,6 +692,10 @@ async fn run_async(args: Args) -> i32 {
                     drops.remove(0);
                     println!("{} DROP socket", ts(start));
                     let _ = cmd.send(Cmd::DropSocket);
+                }
+                if let Some((_, minutes)) = sleep_at.take_if(|(at, _)| start.elapsed().as_secs_f64() > *at) {
+                    println!("{} SLEEP {minutes} min", ts(start));
+                    shared.heard.sleep(Duration::from_secs_f64(minutes * 60.0));
                 }
                 if let Some(at) = args.mute_after
                     && !muted_once && start.elapsed().as_secs_f64() > at

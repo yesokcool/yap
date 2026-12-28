@@ -70,6 +70,7 @@ final class FakeMesh: CallMesh {
 @MainActor
 final class FakeDirectory: CallDirectory {
     var sessions: [String: Session] = [:]
+    var users: [String: User] = [:]
     var held: Set<String> = []
     func holdSession(_ session: Session) {
         sessions[session.sid] = session
@@ -81,6 +82,7 @@ final class FakeDirectory: CallDirectory {
     }
 
     func add(_ sid: String, uid: String, in channel: String? = "lounge", resume: Bool = true, prev: String? = nil) {
+        users[uid] = User(id: uid, name: uid, color: "#fff")
         sessions[sid] = Session(sid: sid, uid: uid, client: "web", voice: channel.map { VoiceState(channelId: $0, muted: false, deafened: false, resume: resume, prev: prev) })
     }
 }
@@ -238,6 +240,13 @@ final class CallKeeperTests {
         #expect(chimes.isEmpty)
     }
 
+    @Test func someoneBannedWhileWeWereAwayIsNotKept() {
+        directory.users["ada"] = nil // (`ready` doesn't list them any more)
+        dropAndResume(readySessions: [])
+        #expect(!mesh.peerSids.contains("s-ada") && directory.sessions["s-ada"] == nil)
+        #expect(Set(keeper.ghosts.keys) == ["s-ben"], "Ben may still come back")
+    }
+
     @Test func notBackIn20sGivesUp() {
         var gaveUp = false
         keeper.onGaveUp = { gaveUp = true }
@@ -317,6 +326,16 @@ final class CallKeeperTests {
         #expect(!mesh.peerSids.contains("s-ada"))
         #expect(directory.sessions["s-ada"] == nil)
         #expect(chimes == [.peerLeft(uid: "ada")], "now they've left")
+    }
+
+    @Test func aGhostWhoIsBannedIsLetGoAtOnce() {
+        voice("s-ada", channel: nil, lost: true)
+        voice("s-ben", channel: nil, lost: true)
+        keeper.memberGone("ada")
+        #expect(!keeper.isGhost("s-ada") && !mesh.peerSids.contains("s-ada"))
+        #expect(directory.sessions["s-ada"] == nil)
+        #expect(keeper.isGhost("s-ben"), "Ben may still come back")
+        #expect(chimes == [.peerLeft(uid: "ada")])
     }
 
     @Test func aGhostWhoseConnectionFailsOrStaysDown5sIsLetGo() {

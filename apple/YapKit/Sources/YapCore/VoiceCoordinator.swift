@@ -36,8 +36,14 @@ public protocol VoiceCoordinator: AnyObject {
     func clientConnectionDropped()
     /// Signed out or blocked: leave voice for good.
     func clientDidSignOut()
+    /// Something came from the server (any frame, a pong too), just before it's handled.
+    func clientHeardServer()
+    /// Someone was banned (or isn't in yet): they're not coming back to a call.
+    func clientMemberGone(_ uid: String)
     /// A session's voice channel changed (`voice` event), including our own echo.
     func clientVoiceChanged(_ change: VoiceChange)
+    /// The server refused a `voice.join` of ours (its error's `code`): no other answer to it comes.
+    func clientJoinRefused(code: String)
     func clientSessionLeft(sid: String)
     func clientReceivedSignal(_ data: SignalData, from sid: String)
     /// A channel changed (e.g. its shared voice quality).
@@ -45,5 +51,8 @@ public protocol VoiceCoordinator: AnyObject {
 }
 
 public extension VoiceCoordinator {
+    func clientHeardServer() {}
+    func clientMemberGone(_ uid: String) {}
+    func clientJoinRefused(code: String) {}
     func clientChannelChanged(_ channel: Channel) {}
 }

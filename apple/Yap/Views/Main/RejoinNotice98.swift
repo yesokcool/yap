@@ -3,15 +3,16 @@ import YapCore
 import YapVoice
 
 /// After a relaunch (iOS stopped Yap, a crash, quitting mid-call): "You
-/// were in Lounge." with Rejoin and ×, for 10 minutes after the call. A
-/// raised bar like a hang's; it never joins by itself.
+/// were in Lounge." with Rejoin and ×, for 10 minutes after the call. On the
+/// Mac also after 5 minutes or more away from a call (asleep, no connection),
+/// until you answer. A raised bar like a hang's; it never joins by itself.
 struct RejoinNotice98: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         if let call = model.rejoinOffer.call,
            let channel = model.client.channelsById[call.channelId],
-           call.shows(inVoice: model.voice.isInVoice, channel: channel, now: Date()) {
+           call.shows(inVoice: model.voice.isInVoice, channel: channel, now: Date(), online: model.client.phase == .online) {
             HStack(spacing: 6) {
                 Image(systemName: "speaker.wave.2.fill")
                     .font(.system(size: 12, weight: .semibold))

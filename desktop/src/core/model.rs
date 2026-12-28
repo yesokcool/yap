@@ -118,6 +118,9 @@ pub struct Model {
     /// (channel, text) of messages the server refused: back into that channel's
     /// message box if it's empty (the UI takes them).
     pub composer_restore: Vec<(String, String)>,
+    /// Pictures that couldn't be sent: back into that channel's tray if it's
+    /// empty (the UI takes them).
+    pub picture_restore: Vec<PictureBack>,
     /// channelId -> uid -> expires
     pub typing: HashMap<String, HashMap<String, Instant>>,
     pub voice_channel: Option<String>,
@@ -265,6 +268,8 @@ pub struct ScreenModel {
     pub watchers: Vec<String>,
     /// Whose screen we watch.
     pub watching: Option<Watching>,
+    /// It's in a window of its own (the UI says so): the chat is back in its place.
+    pub popped: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +286,16 @@ pub struct Watching {
     pub uid: String,
     /// They stopped sharing (or left): the view says so, then closes itself 2 s later.
     pub ended: Option<Instant>,
+}
+
+/// A picture that couldn't be sent, as it was in the tray.
+#[derive(Clone)]
+pub struct PictureBack {
+    pub channel: String,
+    /// What you picked, and whether "Full res" was on.
+    pub picked: Arc<Vec<u8>>,
+    pub full: bool,
+    pub reply_to: Option<String>,
 }
 
 /// A quiet line at its moment in a channel, for this session only
@@ -551,6 +566,7 @@ impl Model {
             history: HashMap::new(),
             pending: Vec::new(),
             composer_restore: Vec::new(),
+            picture_restore: Vec::new(),
             typing: HashMap::new(),
             voice_channel: None,
             voice_wanted: None,
@@ -690,15 +706,30 @@ impl Model {
         self.channels.iter().filter(|c| c.is_text()).min_by_key(|c| c.position)
     }
 
+    /// Are you looking at the open channel: the window is in front, and nothing
+    /// is in the chat's place (Draw, Space, a screen you're watching). Only then
+    /// does a new message there count as read, and a mention stay quiet.
+    pub fn chat_showing(&self) -> bool {
+        self.window_focused && self.view.is_none() && (self.screen.watching.is_none() || self.screen.popped)
+    }
+
     pub fn is_unread(&self, c: &Channel) -> bool {
         if !c.is_chat() {
             return false;
         }
         let Some(last) = c.last_message_at else { return false };
-        if c.id == self.config.channel && self.window_focused {
+        if c.id == self.config.channel && self.chat_showing() {
             return false;
         }
         last > self.config.last_read.get(&c.id).copied().unwrap_or(0)
+    }
+
+    /// A picture that couldn't be sent: it goes back to the tray, its caption to the message box.
+    pub fn give_back(&mut self, picture: PictureBack, caption: String) {
+        if !caption.trim().is_empty() {
+            self.composer_restore.push((picture.channel.clone(), caption));
+        }
+        self.picture_restore.push(picture);
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -780,11 +811,11 @@ impl Model {
     /// so the next launch can offer it again. Returns whether it changed.
     pub fn note_call(&mut self, now: i64) -> bool {
         let Some(channel) = self.voice_channel.clone() else { return false };
-        let fresh = self.config.last_call.as_ref().is_some_and(|c| c.channel == channel && c.server == self.config.server && (0..60_000).contains(&(now - c.at)));
+        let fresh = self.config.last_call.as_ref().is_some_and(|c| !c.away && c.channel == channel && c.server == self.config.server && (0..60_000).contains(&(now - c.at)));
         if fresh {
             return false;
         }
-        self.config.last_call = Some(crate::config::LastCall { server: self.config.server.clone(), channel, at: now });
+        self.config.last_call = Some(crate::config::LastCall { server: self.config.server.clone(), channel, at: now, away: false });
         self.config_dirty = true;
         true
     }

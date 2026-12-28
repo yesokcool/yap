@@ -207,7 +207,7 @@ export function renderHangs() {
   if (!hang) return;
   const where = hang.channelId ? state.channels.get(hang.channelId)?.name : null;
   bar.innerHTML = `<span>🗓 <b>${esc(hang.title)}</b> is starting${where ? ` · ${esc(where)}` : ''}</span><span class="spacer"></span>
-    ${hang.channelId && state.voiceChannel !== hang.channelId ? `<button class="btn small primary" type="button" data-action="hang-join" data-id="${esc(hang.id)}">Join voice</button>` : ''}
+    ${state.channels.has(hang.channelId) && state.voiceChannel !== hang.channelId ? `<button class="btn small primary" type="button" data-action="hang-join" data-id="${esc(hang.id)}">Join voice</button>` : ''}
     <button class="icon-btn tiny" type="button" data-action="hang-dismiss" aria-label="Dismiss" title="Dismiss">${icon('x')}</button>`;
 }
 

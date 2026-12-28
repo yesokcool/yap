@@ -162,6 +162,41 @@ struct Round12Tests {
         #expect(again.call == nil && store.load() == nil)
     }
 
+    /// The Mac slept, or had no connection, for 5 minutes or more in a call.
+    @Test func afterBeingAwayTheOfferStaysUntilItsAnswered() {
+        let store = Self.store()
+        let lounge = Channel(id: "lounge", name: "Lounge", kind: .voice, position: 0)
+        let tomorrow = Date().addingTimeInterval(12 * 3600)
+        var current: String? = "lounge"
+        let offer = RejoinOffer(store: store)
+        offer.currentCall = { current }
+        offer.callChanged()
+        // As `VoiceController` does it: out of the call, then the offer.
+        current = nil
+        offer.callChanged()
+        offer.offerAfterAway("lounge")
+        let call = offer.call
+        #expect(call?.shows(inVoice: false, channel: lounge, now: tomorrow, online: true) == true, "no 10 minutes for this one")
+        #expect(call?.shows(inVoice: false, channel: lounge, now: tomorrow, online: false) == false, "Rejoin needs the server")
+        #expect(call?.shows(inVoice: false, channel: nil, now: tomorrow, online: true) == false, "the channel is gone")
+        // Quitting and opening Yap again isn't an answer.
+        for _ in 0..<2 { #expect(RejoinOffer(store: store, now: tomorrow).call == call) }
+        offer.dismiss()
+        #expect(offer.call == nil && RejoinOffer(store: store).call == nil, "dismissed")
+        offer.offerAfterAway("lounge")
+        current = "games"
+        offer.callChanged()
+        #expect(offer.call == nil && store.load()?.channelId == "games" && store.load()?.away != true, "joined a voice channel")
+        offer.offerAfterAway("lounge")
+        offer.forget()
+        #expect(offer.call == nil && RejoinOffer(store: store).call == nil, "signed out")
+    }
+
+    @Test func aRecordFromAnOlderVersionStillReads() throws {
+        let old = try JSONDecoder().decode(LastCall.self, from: Data(#"{"channelId":"lounge","at":0}"#.utf8))
+        #expect(old.channelId == "lounge" && old.away == nil)
+    }
+
     @Test func joiningACallTakesTheBarAway() {
         let store = Self.store()
         store.save(LastCall(channelId: "lounge", at: Date()))

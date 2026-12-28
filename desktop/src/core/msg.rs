@@ -255,7 +255,7 @@ impl Core {
                 }
                 self.repaint();
             }
-            ServerMsg::Error { code, message, re } => {
+            ServerMsg::Error { code, message, re, id } => {
                 if code == "banned" || code == "denied" {
                     // The server closes the socket; don't keep knocking.
                     if let Some(n) = self.net.take() {
@@ -263,6 +263,7 @@ impl Core {
                     }
                     self.net_rx = None;
                     self.online = false;
+                    self.end_call("removed from the server");
                     self.on_disconnect();
                     self.set_status(Status::Removed, &message);
                     self.emit(CoreEvent::Error { code, message });
@@ -280,6 +281,7 @@ impl Core {
                         self.shared.store_token(None);
                     }
                     self.shared.model.lock().auth = None;
+                    self.end_call("signed out"); // (while this device was reconnecting to its call)
                     let text = sign_in_error(&code, &message);
                     self.set_status(Status::SignIn, &text);
                     self.emit(CoreEvent::Error { code, message });
@@ -322,6 +324,14 @@ impl Core {
                 // quietly; anything else drops its grey copy (and says why, below).
                 if re.as_deref() == Some("send") && self.send_refused(&code) {
                     return;
+                }
+                if re.as_deref() == Some("edit") && self.edit_refused(id.as_deref(), &code, &message) {
+                    self.emit(CoreEvent::Error { code, message });
+                    self.repaint();
+                    return;
+                }
+                if re.as_deref() == Some("voice.join") {
+                    self.join_refused(&code);
                 }
                 // What was waiting on the refused request stops waiting (it used to stay on
                 // "Loading…" / "Searching…", or keep waiting for a channel that was never made).
@@ -412,7 +422,17 @@ impl Core {
     /// Channels, messages, reactions, pings, typing, emojis, edits, search, pins.
     pub(super) async fn on_chat_msg(&mut self, msg: ServerMsg) {
         match msg {
-            ServerMsg::History { channel_id, messages, has_more } => {
+            ServerMsg::History { channel_id, mut messages, has_more } => {
+                // An edit still on its way stays on show over the server's old text.
+                for x in &mut messages {
+                    let said = self.edits.said(&x.id, &x.body, x.edited_at);
+                    if let Some(next) = said.send {
+                        self.send(next);
+                    }
+                    if let Some(mine) = said.show {
+                        (x.body, x.edited_at) = (mine, Some(now_ms()));
+                    }
+                }
                 let mut m = self.shared.model.lock();
                 let current = m.config.channel.clone();
                 let Some(h) = m.history.get_mut(&channel_id) else { return };
@@ -433,7 +453,7 @@ impl Core {
                 let older = h.older;
                 if channel_id == current {
                     m.scroll = Some(if older { ScrollHint::Anchor } else { ScrollHint::Bottom });
-                    if m.window_focused {
+                    if m.chat_showing() {
                         m.mark_read(&channel_id, None);
                     }
                 }
@@ -479,15 +499,17 @@ impl Core {
                     if nonce.is_some() {
                         m.scroll = Some(ScrollHint::Bottom);
                     }
-                    if m.window_focused {
+                    if m.chat_showing() {
                         m.mark_read(&message.channel_id, Some(message.ts));
+                    } else {
+                        self.chat_showing = false; // (read by the first tick that finds the chat showing)
                     }
                 }
                 let from = m.user_name(&message.uid);
                 let mention = m.mentions_me(&message);
                 let focused = m.window_focused;
-                let elsewhere = message.channel_id != m.config.channel;
-                if mention && (elsewhere || !focused) {
+                let unseen = message.channel_id != m.config.channel || !m.chat_showing();
+                if mention && unseen {
                     *m.mentions.entry(message.channel_id.clone()).or_insert(0) += 1;
                 }
                 let notify = m.config.notifications;
@@ -497,7 +519,7 @@ impl Core {
                 // Quiet hours hold back this app's own notifications (and their sounds) too.
                 let quiet = self.shared.model.lock().quiet(mention);
                 if mention {
-                    if (elsewhere || !focused) && !quiet {
+                    if unseen && !quiet {
                         self.chime(Chime::Mention);
                     }
                     if !focused && !quiet {
@@ -690,9 +712,15 @@ impl Core {
                         }
                     }
                 }
+                let said = self.edits.said(&id, &body, (edited_at > 0).then_some(edited_at));
+                if let Some(next) = said.send {
+                    self.send(next); // (you'd edited it again meanwhile)
+                }
                 if let Some(msg) = self.shared.model.lock().history.get_mut(&channel_id).and_then(|h| h.messages.iter_mut().find(|x| x.id == id)) {
-                    msg.body = body.clone();
-                    msg.edited_at = (edited_at > 0).then_some(edited_at);
+                    (msg.body, msg.edited_at) = match said.show {
+                        Some(mine) => (mine, Some(now_ms())),
+                        None => (body.clone(), (edited_at > 0).then_some(edited_at)),
+                    };
                     if sealed {
                         // Encrypted in place: the picture/GIF are inside the note now.
                         msg.gif = None;
@@ -761,6 +789,7 @@ impl Core {
     pub(super) async fn on_people_msg(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::User { user } => {
+                let gone = (!user.is_member()).then(|| user.id.clone());
                 {
                     let mut m = self.shared.model.lock();
                     // Me, renamed or recolored (on another device, or the server turned down the
@@ -773,6 +802,16 @@ impl Core {
                     // Kept for names on old messages; `is_member()` hides
                     // pending/banned users from the member list.
                     m.users.insert(user.id.clone(), user);
+                }
+                // Banned while their connection was down: they aren't coming back to the call we're keeping for them.
+                if let Some(uid) = gone {
+                    let kept: Vec<String> = {
+                        let m = self.shared.model.lock();
+                        m.ghosts.keys().filter(|g| m.sessions.get(*g).is_some_and(|s| s.uid == uid)).cloned().collect()
+                    };
+                    for sid in kept {
+                        self.drop_ghost(&sid, false);
+                    }
                 }
                 self.repaint();
             }
@@ -887,6 +926,13 @@ impl Core {
         match msg {
             ServerMsg::DrawState { canvas, strokes, board, by, why, at } => {
                 let event = format!("state {} {}", canvas.map_or("?".into(), |c| c.to_string()), why.as_deref().unwrap_or(""));
+                let mut strokes = strokes;
+                // Our own question answered (not someone changing the easel): what the server hasn't got stays, and goes out again.
+                if by.is_none() {
+                    let page = canvas.or(self.shared.model.lock().draw.page);
+                    let missing = self.unsent.answered(page, &strokes);
+                    strokes.extend(missing);
+                }
                 {
                     let mut m = self.shared.model.lock();
                     let me = m.config.uid.clone();
@@ -985,6 +1031,7 @@ impl Core {
                 self.repaint();
             }
             ServerMsg::DrawUndo { id } => {
+                self.unsent.forget(&id);
                 {
                     let mut m = self.shared.model.lock();
                     let d = &mut m.draw;
@@ -1001,6 +1048,7 @@ impl Core {
             }
             // (Servers from before v0.54: a fresh page.)
             ServerMsg::DrawClear { by } => {
+                self.unsent.clear();
                 {
                     let mut m = self.shared.model.lock();
                     m.draw.strokes.clear();
@@ -1022,6 +1070,7 @@ impl Core {
                         return;
                     }
                     let gone = m.draw.wipe(l);
+                    self.unsent.wiped(l, m.draw.page);
                     m.draw.changed();
                     // (A whole-drawing clear comes as one wipe per layer: said once.)
                     if by != m.config.uid && !(all && l != 0) {
@@ -1248,6 +1297,7 @@ impl Core {
 
     pub(super) async fn on_ready(&mut self, sid: String, uid: Option<String>, channels: Vec<Channel>, users: Vec<User>, sessions: Vec<Session>, emojis: Vec<Emoji>) {
         self.voice.set_my_sid(sid.clone());
+        self.asks.clear(); // (the old connection's answers aren't coming any more)
         let before;
         let admitted;
         let (channel, wanted) = {
@@ -1344,10 +1394,14 @@ impl Core {
                 m.draw.live.clear();
             }
             self.send(out::view(Some(v.name())));
-            let _ = match v {
-                View::Draw => self.send(out::draw_state()),
-                View::Space => self.send(out::space_state()),
-            };
+            if v == View::Space {
+                self.send(out::space_state());
+            }
+        }
+        // (Also after going somewhere else: the old connection may have lost a line you drew.)
+        if view == Some(View::Draw) || !self.unsent.is_empty() {
+            self.unsent.opened(Instant::now());
+            self.send(out::draw_state());
         }
         // Messages still grey go again, as they were sent (same nonce), in the order written.
         for (nonce, frame) in self.outbox.reconnect() {
@@ -1355,15 +1409,18 @@ impl Core {
                 self.outbox.unsent(&nonce);
             }
         }
+        // Edits without an answer too: the server says the same again if one had arrived after all.
+        for frame in self.edits.again() {
+            self.send(frame);
+        }
         if let Some(w) = wanted {
             let exists = self.shared.model.lock().channel(&w).is_some();
             if exists {
                 self.join_voice(w).await;
             } else {
-                self.end_resume();
-                self.voice.hangup_all();
-                *self.shared.voice_peers.lock() = Vec::new();
-                self.shared.audio.stop();
+                // Archived while our connection was down: out of the call, a screen share too.
+                self.shared.model.lock().voice_wanted = Some(w);
+                self.end_call("the channel is gone (it was archived)");
             }
         }
         self.repaint();

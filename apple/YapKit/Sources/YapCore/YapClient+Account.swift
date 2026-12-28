@@ -152,6 +152,7 @@ extension YapClient {
         connection?.stop()
         let connection = YapConnection(url: endpoint.webSocketURL, protocols: endpoint.webSocketProtocols, session: urlSession)
         connection.onOpen = { [weak self] in self?.sendHello() }
+        connection.onHeard = { [weak self] in self?.voice?.clientHeardServer() }
         connection.onMessage = { [weak self] in self?.handle($0) }
         connection.onClose = { [weak self] in self?.connectionClosed($0) }
         self.connection = connection
@@ -174,9 +175,11 @@ extension YapClient {
         case .stopped:
             return
         case .badKey:
+            // Signed out, and the link is an old one: no coming back to this call,
+            // so the mic closes too (the call itself would go on without the server).
             mySid = nil
-            resumeKey = nil // no coming back to this call
-            voice?.clientConnectionDropped()
+            resumeKey = nil
+            voice?.clientDidSignOut()
             authError = AuthError(code: "bad_key", message: "That invite link doesn't work anymore. Paste the new one.", mode: .login)
             phase = .needsInvite
         case .signedOut:
@@ -251,6 +254,7 @@ extension YapClient {
                 handoffWaiter?(nil)
                 handoffWaiter = nil
             } else {
+                if re == "voice.join" { voice?.clientJoinRefused(code: code) }
                 notice = Notice(text: message)
             }
         }
@@ -263,7 +267,9 @@ extension YapClient {
         connection = nil
         // This device was signed out elsewhere (revoked, or "Sign out
         // everywhere else"): the same clean slate as signing out here.
-        if code == "bad_token" { endSession() }
+        // A reconnect refused for another reason keeps the token, but the sign-in
+        // screen shows: out of the call too, or its mic stays open behind it.
+        if code == "bad_token" { endSession() } else if attempted == nil { voice?.clientDidSignOut() }
         var mode: AuthMode = .login
         if case .signup = attempted { mode = .signup }
         if ["bad_token", "bad_login", "locked", "no_pin"].contains(code) { mode = .login }
@@ -308,6 +314,7 @@ extension YapClient {
         histories = [:]
         outbox = [:]
         sendLine = SendLine()
+        editLine = EditLine()
         pacer?.cancel()
         pacer = nil
         returnedDraft = nil

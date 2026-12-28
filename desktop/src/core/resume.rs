@@ -102,7 +102,9 @@ impl Core {
                 let ch = ghost.and_then(|g| g.voice.as_ref()).map(|v| v.channel_id.clone());
                 // (Their OBS link in the channel isn't them back.)
                 let back = m.sessions.values().any(|s| s.uid == uid && !s.is_obs() && !m.ghosts.contains_key(&s.sid) && s.voice.as_ref().map(|v| &v.channel_id) == ch.as_ref());
-                (ghost.and_then(|g| g.voice.as_ref()).is_some_and(|v| v.resume), back, uid, ghost.is_some_and(Session::is_obs))
+                // (Banned while we were away: not coming back.)
+                let gone = !uid.is_empty() && !m.users.get(&uid).is_some_and(|u| u.is_member());
+                (!gone && ghost.and_then(|g| g.voice.as_ref()).is_some_and(|v| v.resume), back, uid, ghost.is_some_and(Session::is_obs))
             };
             if !resumable || back {
                 self.drop_ghost(&sid, true);

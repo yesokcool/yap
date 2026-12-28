@@ -34,6 +34,11 @@ export const PIX_W = 640;
 export const PIX_H = 400;
 const PAPER = '#ffffff';
 const SEND_EVERY_MS = 40;
+/** A dead connection is noticed within half a minute (conn.js): a stroke sent this long ago on one that stands arrived. */
+const ARRIVED_MS = 60_000;
+/** Strokes sent again after a reconnect: this many at once, then one every so often (the server's limit is 40, then 8 a second). */
+const AGAIN_AT_ONCE = 20;
+const AGAIN_EVERY_MS = 200;
 /**
  * What the server keeps of a stroke (worker/validate.ts › cleanStroke): at most
  * this many numbers (x, y pairs), each no further than this past the page. A
@@ -171,7 +176,7 @@ function wobble(p, _strokeId, frame) {
 export class DrawBoard {
   /**
    * @param {HTMLElement} root
-   * @param {{ send: (msg: object) => void, upload: (blob: Blob, params: object) => Promise<object | null>, share: (blob: Blob) => Promise<void>,
+   * @param {{ send: (msg: object) => boolean, upload: (blob: Blob, params: object) => Promise<object | null>, share: (blob: Blob) => Promise<void>,
    *           who: (uid: string) => {name: string, color: string} | null, whoSid: (sid: string) => {name: string, color: string} | null,
    *           me: () => string, toast: (t: string) => void }} hooks
    */
@@ -181,6 +186,10 @@ export class DrawBoard {
     this.strokes = []; // committed, in order (the drawing on the easel)
     this.live = new Map(); // key (sid:sk or 'me') -> { c, w, e, p, at, who }
     this.mine = []; // my stroke ids, for undo
+    this.unsent = new Map(); // my strokes the server may not have: id -> { stroke, pg, at (sent; 0 = not yet), again (sent a second time) }
+    this.since = 0; // when Draw opened, or this connection came
+    this.asked = 0; // when we last asked for the drawing
+    this.round = 0; // which sending again is the latest
     this.pageId = null; // the drawing on the easel
     this.board = []; // the drawings on the board, taken down, and the easel's (DrawPage)
     this.versions = null; // the easel drawing's history, once asked for
@@ -304,9 +313,68 @@ export class DrawBoard {
     }, WIGGLE_MS);
   }
 
+  /** Draw opens, or the page is connected again: ask for the drawing as the server has it. */
   open() {
-    this.hooks.send({ t: 'draw.state' });
+    this.round++;
+    for (const e of this.unsent.values()) e.again = false;
+    this.since = Date.now();
+    this.#ask();
     this.#resize();
+  }
+
+  #ask() {
+    this.asked = Date.now();
+    this.hooks.send({ t: 'draw.state' });
+  }
+
+  // ── My strokes on a connection that drops ────────────────────────────────
+  // The server says nothing back to a stroke, and a connection can be dead for a while before anyone
+  // notices. So the ones it may not have are kept (`unsent`); when its copy of the drawing comes, the
+  // missing ones stay on the page and go out again. It keeps a stroke id once, so a repeat is harmless.
+
+  /** While connected: is there a stroke of mine the server may not have? (One sent a minute ago on this connection, which still stands, arrived.) */
+  waiting() {
+    const old = Date.now() - ARRIVED_MS;
+    for (const [strokeId, e] of this.unsent) if (e.at >= this.since && e.at < old) this.unsent.delete(strokeId);
+    return this.unsent.size > 0;
+  }
+
+  #send(e) {
+    const { id: sk, uid, ...rest } = e.stroke;
+    if (!this.hooks.send({ t: 'draw.stroke', sk, ...rest, pg: e.pg })) return false;
+    e.at = Date.now();
+    return true;
+  }
+
+  /** The server's copy just came: put back what it doesn't have. What it still lacks after a second time was taken off meanwhile (a clear), and stays off. */
+  #putBack() {
+    const has = new Set(this.strokes.map((s) => s.id));
+    const missing = [];
+    for (const [strokeId, e] of this.unsent) {
+      if (has.has(strokeId) || e.again) {
+        this.unsent.delete(strokeId);
+        continue;
+      }
+      if (e.pg === this.pageId) {
+        this.strokes.push(e.stroke);
+        this.mine.push(strokeId);
+      }
+      if (e.at < this.asked) missing.push(e); // (else it went out after we asked: it's on its way)
+    }
+    if (missing.length) this.#sendAgain(missing);
+  }
+
+  /** A few at once, then slowly (the server takes 8 a second), and then another look at the server's copy. */
+  async #sendAgain(missing) {
+    const round = ++this.round;
+    for (const [i, e] of missing.entries()) {
+      if (i >= AGAIN_AT_ONCE) await new Promise((next) => setTimeout(next, AGAIN_EVERY_MS));
+      if (round !== this.round) return;
+      if (!this.unsent.has(e.stroke.id)) continue; // (undone since)
+      if (!this.#send(e)) return; // (the connection went again: the next one starts over)
+      e.again = true;
+    }
+    this.#ask();
   }
 
   // ── Server events ────────────────────────────────────────────────────────
@@ -317,6 +385,7 @@ export class DrawBoard {
     this.pageId = canvas;
     this.strokes = strokes;
     this.mine = strokes.filter((s) => s.uid === this.hooks.me()).map((s) => s.id);
+    if (!by) this.#putBack(); // (our own question answered, not someone changing the easel)
     this.#dropLive();
     this.board = Array.isArray(board) ? board : [];
     this.versions = null;
@@ -385,6 +454,7 @@ export class DrawBoard {
     const before = this.strokes.length;
     this.strokes = this.strokes.filter((s) => s.id !== strokeId);
     this.mine = this.mine.filter((x) => x !== strokeId);
+    this.unsent.delete(strokeId);
     if (this.strokes.length === before) return;
     this.#changed();
     this.#redrawCommitted();
@@ -396,6 +466,7 @@ export class DrawBoard {
     this.strokes = this.strokes.filter((s) => layerOf(s) !== l);
     const left = new Set(this.strokes.map((s) => s.id));
     this.mine = this.mine.filter((x) => left.has(x));
+    for (const [strokeId, e] of this.unsent) if (e.pg === this.pageId && layerOf(e.stroke) === l) this.unsent.delete(strokeId);
     this.#changed();
     this.#redrawCommitted();
     const name = this.hooks.who(by)?.name ?? 'Someone';
@@ -427,7 +498,11 @@ export class DrawBoard {
   undo() {
     if (this.preview) return;
     const last = this.mine.pop();
-    if (last) this.hooks.send({ t: 'draw.undo', id: last });
+    if (!last) return;
+    const waiting = this.unsent.get(last);
+    this.unsent.delete(last); // (it never goes out again)
+    if (waiting && !waiting.at) return this.onUndo({ id: last }); // it never went out at all: it just comes off the page
+    this.hooks.send({ t: 'draw.undo', id: last });
   }
 
   /** Download what you see (hidden layers left out), as a PNG or the wiggling GIF. */
@@ -994,8 +1069,9 @@ export class DrawBoard {
    * was started on: when the easel changed meanwhile, it stays on that one.
    */
   #add(stroke, pg = this.pageId) {
-    const { id: sk, uid, ...rest } = stroke;
-    this.hooks.send({ t: 'draw.stroke', sk, ...rest, pg });
+    const entry = { stroke, pg, at: 0, again: false };
+    this.unsent.set(stroke.id, entry);
+    if (this.#send(entry)) this.waiting(); // (forgets the ones that surely arrived)
     if (pg !== this.pageId) return this.#scheduleLive();
     this.strokes.push(stroke);
     this.mine.push(stroke.id);

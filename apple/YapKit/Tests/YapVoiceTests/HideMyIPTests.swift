@@ -48,6 +48,7 @@ struct HideMyIPTests {
         voice.engine.prepare(iceServers: IceServerConfig.fallback)
         #expect(!voice.relayMissing, "only in a call")
         // Our join lands.
+        voice.wantedChannelId = "lounge"
         client.receiveForTesting(.voice(sid: "s1", channelId: "lounge", muted: false, deafened: false, screen: false))
         #expect(voice.relayMissing)
         #expect(voice.reportSettings().contains("Hide my IP address: on, but this server has no voice relay (nobody can be reached)"))

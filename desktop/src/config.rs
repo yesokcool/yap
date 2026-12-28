@@ -139,6 +139,10 @@ pub struct LastCall {
     pub channel: String,
     /// Unix ms: when we were last in it.
     pub at: i64,
+    /// It ended because we were asleep or offline too long: offered until
+    /// it's answered, since nobody may be at the computer for hours yet.
+    #[serde(default)]
+    pub away: bool,
 }
 
 /// How long after a call "You were in …" is offered.
@@ -148,7 +152,7 @@ impl LastCall {
     /// Is this a call to offer again on `server`, `now` (Unix ms)? (A clock that
     /// went backwards doesn't count as recent.)
     pub fn offer(&self, server: &str, now: i64) -> bool {
-        self.server == server && !self.channel.is_empty() && (0..=REJOIN_MS).contains(&(now - self.at))
+        self.server == server && !self.channel.is_empty() && (self.away || (0..=REJOIN_MS).contains(&(now - self.at)))
     }
 }
 
@@ -559,12 +563,15 @@ mod tests {
         assert_eq!(c.mic_volume, 0.0);
         // A call is offered again on the same server within 10 minutes, not after,
         // not on another server, and not from a clock that went backwards.
-        let call = LastCall { server: "https://a".into(), channel: "lounge".into(), at: 1_000_000 };
+        let call = LastCall { server: "https://a".into(), channel: "lounge".into(), at: 1_000_000, away: false };
         assert!(call.offer("https://a", 1_000_000));
         assert!(call.offer("https://a", 1_000_000 + REJOIN_MS));
         assert!(!call.offer("https://a", 1_000_000 + REJOIN_MS + 1));
         assert!(!call.offer("https://b", 1_000_000));
         assert!(!call.offer("https://a", 999_000));
+        // Away from it for too long: until it's answered, on the same server.
+        let away = LastCall { away: true, ..call.clone() };
+        assert!(away.offer("https://a", 1_000_000 + 100 * REJOIN_MS) && !away.offer("https://b", 1_000_000));
         // It survives a save and a load.
         let mut c = Config { last_call: Some(call.clone()), ..Config::default() };
         c = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();

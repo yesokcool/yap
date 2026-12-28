@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import { TEMP_RE, deviceLabel, hashPin, isPassword, isSecret, needsRehash, passwordRule, tempPassword, verifyPin, weakPassword } from '../worker/auth.ts';
 import COMMON_PASSWORDS from '../worker/common-passwords.ts';
 import { WORDS } from '../worker/words.ts';
-import { clamp, cleanAnchor, cleanGif, cleanImage, cleanName, cleanStroke, cleanVaultWrap, nameKey, sameName, signalOk } from '../worker/validate.ts';
+import { clamp, cleanAnchor, cleanGif, cleanImage, cleanName, cleanStroke, cleanVaultWrap, cut, nameKey, sameName, signalOk } from '../worker/validate.ts';
 import { pictureProblem, pictureSize, sniffImage } from '../worker/pictures.ts';
 
 // Workers have crypto.subtle.timingSafeEqual (a Cloudflare extra); Node doesn't.
@@ -197,6 +197,16 @@ await test('names that look alike are the same name: case, accents, full-width, 
   assert.equal(cleanName('Cl​eo‮', 32), 'Cleo', 'invisible and bidi characters go');
   assert.ok(sameName('cleo', 'Cleo') && sameName('Cléo', 'Cléo'), 'sign-in: same name in any case or form');
   assert.ok(!sameName('Clеo', 'Cleo'), 'sign-in never treats a look-alike as you');
+});
+
+await test('a text cut to its limit never ends in half an emoji (the desktop app can’t read a frame with one); whole ones stay', () => {
+  const away = `${'x'.repeat(79)}🦊`; // 80 characters to a person, 81 UTF-16 units
+  assert.equal(cut(away, 80), 'x'.repeat(79));
+  assert.equal(cut(away, 81), away);
+  assert.equal(cut('🦊👨‍👩‍👧 é', 200), '🦊👨‍👩‍👧 é', 'nothing to cut');
+  assert.equal(cut('a\ud83d b', 200), 'a b', 'half of one that somebody sent goes too');
+  assert.equal(cleanName(away, 80), 'x'.repeat(79), 'names, away messages, poll options');
+  assert.equal(cleanStroke({ sk: 'stroke1', c: '#000000', w: 5, p: [1, 2], k: 'text', text: `${'x'.repeat(199)}🦊` }, 8).text, 'x'.repeat(199), 'words on Draw');
 });
 
 await test('relayed signals: a candidate line index must be a small whole number (old Apple apps crash otherwise)', () => {

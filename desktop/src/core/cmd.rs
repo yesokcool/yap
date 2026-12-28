@@ -70,7 +70,8 @@ pub enum Cmd {
     /// Send a KLIPY GIF to the current channel, with an optional caption.
     SendGif { gif: crate::protocol::Gif, caption: String, reply_to: Option<String> },
     /// Send a picture that was staged (and shrunk in the background) with a caption.
-    SendStagedPicture { slot: crate::picture::PrepSlot, caption: String, reply_to: Option<String> },
+    /// `picked` and `full` go back to the tray if it can't be sent.
+    SendStagedPicture { picked: std::sync::Arc<Vec<u8>>, full: bool, slot: crate::picture::PrepSlot, caption: String, reply_to: Option<String> },
     /// Edit one of our messages (custom-emoji encoding already applied).
     Edit { id: String, body: String },
     /// Send a picture (raw file bytes; shrunk and re-encoded as needed) with a caption.

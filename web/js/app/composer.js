@@ -148,6 +148,7 @@ export function startEdit(id) {
   // (`from` is the text you're changing as it is now: your other device may change it while you write.)
   state.editing = { id: m.id, channelId: m.channelId, m, from: { body: m.body, editedAt: m.editedAt }, note, draft: state.editing ? state.editing.draft : input.value };
   input.value = plainEmojis(text);
+  state.editing.shown = input.value; // (updates.js: an edit you changed nothing in isn't worth keeping)
   autosize();
   input.focus();
   input.setSelectionRange(input.value.length, input.value.length);

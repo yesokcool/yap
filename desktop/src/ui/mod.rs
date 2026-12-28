@@ -148,8 +148,9 @@ pub enum Act {
     ClearJump,
     /// Space played the first n queued mini-game updates.
     ClearSpaceGames(usize),
-    /// The first n refused messages' texts went back into their message boxes.
-    ClearRestored(usize),
+    /// The first of these refused messages' texts went back into their message
+    /// boxes, and the first of these pictures into their trays.
+    ClearRestored { texts: usize, pictures: usize },
     /// Put a (pasted) picture in the tray above the composer.
     StagePicture(Vec<u8>),
     /// Open the file picker.
@@ -525,14 +526,18 @@ impl App {
         if self.editing.is_some() {
             chat::cancel_edit(self);
         }
-        let thumb = Arc::new(parking_lot::Mutex::new(None));
-        let repaint = self.shared.repaint.clone();
-        let bytes = Arc::new(bytes);
-        let slot = crate::picture::prepare_in_background(bytes.clone(), false, Some(thumb.clone()), move || repaint());
-        self.staged = Some(Staged::Picture { bytes, full: false, slot, thumb, tex: None });
+        self.staged = Some(self.staged_picture(Arc::new(bytes), false));
         self.emoji_picker = None;
         self.gif_picker.open = false;
         self.focus_composer = true;
+    }
+
+    /// A picture for the tray (it shrinks in the background).
+    fn staged_picture(&self, bytes: Arc<Vec<u8>>, full: bool) -> Staged {
+        let thumb = Arc::new(parking_lot::Mutex::new(None));
+        let repaint = self.shared.repaint.clone();
+        let slot = crate::picture::prepare_in_background(bytes.clone(), full, Some(thumb.clone()), move || repaint());
+        Staged::Picture { bytes, full, slot, thumb, tex: None }
     }
 
     /// The tray's "Full res" flipped: prepare the picture again that way.
@@ -600,10 +605,12 @@ impl App {
                     let n = n.min(m.space.games.len());
                     m.space.games.drain(..n);
                 }
-                Act::ClearRestored(n) => {
+                Act::ClearRestored { texts, pictures } => {
                     let mut m = self.shared.model.lock();
-                    let n = n.min(m.composer_restore.len());
+                    let n = texts.min(m.composer_restore.len());
                     m.composer_restore.drain(..n);
+                    let n = pictures.min(m.picture_restore.len());
+                    m.picture_restore.drain(..n);
                 }
                 Act::StagePicture(bytes) => self.stage_picture(bytes),
                 Act::PickFile(purpose) => self.pick_file(purpose),
@@ -689,6 +696,7 @@ impl App {
             drop(m);
             self.shared.apply_gate();
         }
+        self.shared.model.lock().screen.popped = self.screen.popped;
         let focused = ctx.input(|i| i.focused);
         if focused != self.was_focused {
             self.was_focused = focused;
@@ -700,7 +708,7 @@ impl App {
             }
             let mut m = self.shared.model.lock();
             m.window_focused = focused;
-            if focused {
+            if m.chat_showing() {
                 let ch = m.config.channel.clone();
                 m.mark_read(&ch, None);
             }

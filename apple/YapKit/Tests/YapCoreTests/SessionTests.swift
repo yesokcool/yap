@@ -9,9 +9,11 @@ import Testing
 struct SessionTests {
     final class FakeVoice: VoiceCoordinator {
         var signedOut = 0
+        var gone: [String] = []
         func clientDidBecomeReady() {}
         func clientConnectionDropped() {}
         func clientDidSignOut() { signedOut += 1 }
+        func clientMemberGone(_ uid: String) { gone.append(uid) }
         func clientVoiceChanged(_ change: VoiceChange) {}
         func clientSessionLeft(sid: String) {}
         func clientReceivedSignal(_ data: SignalData, from sid: String) {}
@@ -79,6 +81,40 @@ struct SessionTests {
         expectClean(client, store, voice)
         #expect(client.phase == .signedOut && wiped == 1)
         #expect(client.authError?.code == "bad_token" && client.authError?.mode == .login)
+    }
+
+    /// 4003 "wrong invite key": signed out, and the link is an old one. The
+    /// call ends for good (its microphone used to stay open).
+    @Test func anOldLinkEndsTheCall() {
+        let store = MemoryCredentialStore(endpoint: ServerEndpoint(baseURL: URL(string: "https://chat.example.com")!, key: "k"), token: "t")
+        let voice = FakeVoice()
+        let client = signedIn(store, voice: voice)
+        client.connectionClosed(.badKey)
+        #expect(voice.signedOut == 1 && client.phase == .needsInvite)
+    }
+
+    /// The reconnect's hello refused for any other reason: the sign-in screen
+    /// shows, so the call is over too (its microphone used to stay open).
+    @Test(arguments: ["internal", "bad_version"])
+    func aRefusedReconnectEndsTheCall(code: String) {
+        let store = MemoryCredentialStore(endpoint: ServerEndpoint(baseURL: URL(string: "https://chat.example.com")!, key: "k"), token: "t")
+        let voice = FakeVoice()
+        let client = signedIn(store, voice: voice)
+        client.connectionClosed(.lost)
+        client.receiveForTesting(.error(code: code, message: "Server error.", re: "hello"))
+        #expect(voice.signedOut == 1 && client.phase == .signedOut)
+        #expect(store.token == "t", "this device is still signed in")
+    }
+
+    /// Someone else banned: voice hears it (it may be keeping their call).
+    @Test func someoneBannedIsPassedToVoice() {
+        let store = MemoryCredentialStore(endpoint: ServerEndpoint(baseURL: URL(string: "https://chat.example.com")!, key: "k"), token: "t")
+        let voice = FakeVoice()
+        let client = signedIn(store, voice: voice)
+        client.receiveForTesting(.user(User(id: "ada", name: "Ada", color: "#fff", role: .mod)))
+        #expect(voice.gone.isEmpty)
+        client.receiveForTesting(.user(User(id: "ada", name: "Ada", color: "#fff", role: .banned)))
+        #expect(voice.gone == ["ada"] && client.users["ada"] == nil)
     }
 
     /// Every way a sign-in ends tells the app (it signs out its web view too).

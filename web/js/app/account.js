@@ -43,10 +43,10 @@ export function onHelloError(msg) {
   const tried = state.helloPayload;
   state.helloPayload = null;
   const typed = tried?.login?.name ?? tried?.signup?.name;
-  if (msg.code === 'bad_token') {
-    save({ token: '' });
-    leaveVoice('signed out'); // (signed out while this device was reconnecting to its call)
-  }
+  if (msg.code === 'bad_token') save({ token: '' });
+  // Refused while this device was reconnecting to its call: no way back to it, and the sign-in screen covers
+  // its Leave button. (Not for what was typed on that screen: there's no call by then.)
+  if (!tried) leaveVoice(msg.code === 'bad_token' ? 'signed out' : "Yap couldn't sign you back in");
   const loginCodes = ['bad_token', 'pin_required', 'bad_login', 'locked', 'no_pin'];
   let mode = loginCodes.includes(msg.code) || tried?.login ? 'login' : 'signup';
   let error = msg.message;

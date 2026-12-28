@@ -10,6 +10,7 @@ use crate::protocol::ServerMsg;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::{self, Message as WsMessage};
@@ -26,19 +27,66 @@ const CONNECT_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(300) } e
 /// or `error denied`, which the core acts on first, and an OBS link's sockets
 /// with "revoked".)
 pub const WRONG_KEY_CLOSE: u16 = 4003;
+/// …and with this when this device is signed out.
+const SIGNED_OUT_CLOSE: u16 = 4001;
 
 /// Does this close say our invite key is wrong?
 fn wrong_key(code: Option<u16>, reason: &str) -> bool {
     code == Some(WRONG_KEY_CLOSE) && ![" banned", " denied", " revoked"].iter().any(|w| reason.ends_with(w))
 }
 
+/// Out of touch with the server this long in a call, asleep or without a
+/// connection: the call is over here (PROTOCOL.md › Voice › Away for 5 minutes or more).
+const AWAY_MS: i64 = 5 * 60_000;
+
+/// When the server was last heard, by the clock on the wall: `Instant` stands
+/// still while a computer sleeps (macOS, Linux).
+pub struct LastHeard {
+    at: AtomicI64,
+    /// Tests: how far that clock was moved on (what the app sees of a sleep).
+    slept: AtomicI64,
+}
+
+impl LastHeard {
+    pub fn new() -> Self {
+        let heard = Self { at: AtomicI64::new(0), slept: AtomicI64::new(0) };
+        heard.now();
+        heard
+    }
+
+    fn clock(&self) -> i64 {
+        crate::core::now_ms() + self.slept.load(Ordering::Relaxed)
+    }
+
+    pub fn now(&self) {
+        self.at.store(self.clock(), Ordering::Relaxed);
+    }
+
+    /// Was that 5 minutes ago or more?
+    pub fn too_long_ago(&self) -> bool {
+        let ago = self.clock() - self.at.load(Ordering::Relaxed);
+        if ago < 0 {
+            self.now(); // (the clock was set back)
+        }
+        ago >= AWAY_MS
+    }
+
+    /// Tests: the computer slept this long.
+    pub fn sleep(&self, d: Duration) {
+        self.slept.fetch_add(d.as_millis() as i64, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 pub enum NetEvent {
     Open,
+    /// The server answered a heartbeat.
+    Pong,
     Msg(Box<ServerMsg>),
     /// The socket closed (or never opened). `unauthorized` = the invite key is
     /// wrong: a 401 on the upgrade (older servers), or a 4003 close.
-    Closed { unauthorized: bool, reason: String },
+    /// `signed_out` = this device was, from another one or by a new password.
+    Closed { unauthorized: bool, signed_out: bool, reason: String },
 }
 
 pub struct NetHandle {
@@ -105,7 +153,7 @@ pub fn spawn(server: String, key: String, events: mpsc::UnboundedSender<NetEvent
             let request = match ws_request(&server, &key) {
                 Ok(r) => r,
                 Err(e) => {
-                    let _ = events.send(NetEvent::Closed { unauthorized: false, reason: e });
+                    let _ = events.send(NetEvent::Closed { unauthorized: false, signed_out: false, reason: e });
                     return;
                 }
             };
@@ -113,7 +161,7 @@ pub fn spawn(server: String, key: String, events: mpsc::UnboundedSender<NetEvent
                 r = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request)) => r,
                 _ = st.notified() => return,
             };
-            let (unauthorized, reason) = match attempt {
+            let (unauthorized, signed_out, reason) = match attempt {
                 Ok(Ok((ws, _resp))) => {
                     retry = 0;
                     // Drop anything queued while we were offline; the core re-sends what matters on `ready`.
@@ -126,16 +174,16 @@ pub fn spawn(server: String, key: String, events: mpsc::UnboundedSender<NetEvent
                         _ = dn.notified() => ("dropped (test)".to_string(), None),
                         _ = st.notified() => return,
                     };
-                    (wrong_key(code, &reason), reason)
+                    (wrong_key(code, &reason), code == Some(SIGNED_OUT_CLOSE), reason)
                 }
                 Ok(Err(tungstenite::Error::Http(resp))) => {
                     let code = resp.status().as_u16();
-                    (code == 401, format!("HTTP {code}"))
+                    (code == 401, false, format!("HTTP {code}"))
                 }
-                Ok(Err(e)) => (false, e.to_string()),
-                Err(_) => (false, "timed out connecting".to_string()),
+                Ok(Err(e)) => (false, false, e.to_string()),
+                Err(_) => (false, false, "timed out connecting".to_string()),
             };
-            if events.send(NetEvent::Closed { unauthorized, reason }).is_err() {
+            if events.send(NetEvent::Closed { unauthorized, signed_out, reason }).is_err() {
                 return;
             }
             let base = (500u64.saturating_mul(1u64 << retry.min(10))).min(10_000);
@@ -168,6 +216,7 @@ async fn run(ws: Ws, out_rx: &mut mpsc::UnboundedReceiver<String>, events: &mpsc
                     let text = text.as_str();
                     if text == "pong" {
                         pong_deadline = None;
+                        let _ = events.send(NetEvent::Pong);
                         continue;
                     }
                     match serde_json::from_str::<ServerMsg>(text) {
@@ -251,7 +300,7 @@ mod tests {
         let net = spawn(format!("http://{addr}"), "k".into(), tx);
         let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("an answer in time");
         match ev {
-            Some(NetEvent::Closed { unauthorized: false, reason }) => assert!(reason.contains("timed out"), "{reason}"),
+            Some(NetEvent::Closed { unauthorized: false, signed_out: false, reason }) => assert!(reason.contains("timed out"), "{reason}"),
             other => panic!("expected a timeout, got {other:?}"),
         }
         net.stop.notify_waiters();

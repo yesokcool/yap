@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { orderAudioCodecs, orderCodecs, OwnConnection, panGains, SCREEN_QUALITY, tuneOpus } from '../web/js/voice.js';
+import { VoiceAsks } from '../web/js/voice-asks.js';
 import { PAN, voicePan } from '../web/js/space-map.js';
 import { settings } from '../web/js/settings.js';
 import { CLIP, ClipWatch, Gate, GATE, limit, LoudPass, LOUD_PASS, MutedReminder, MUTED_REMINDER, PttLatch, PTT_LATCH_MS, RNNOISE_DELAY } from '../web/js/gate-worklet.js';
@@ -665,6 +666,98 @@ t("loud pass, with the web's real RNNoise: its delay is RNNOISE_DELAY; a squeali
   const keysOut = loudPass(keys, keysWet);
   assert.equal(keysOut.passed, 0, 'typing never trips it');
   assert.ok(Math.abs(dbOf(keysOut.y) - dbOf(keysWet)) < 0.01);
+});
+
+// ── What we've asked of the server about our place in voice (voice-asks.js) ──
+
+const asking = (...list) => Object.assign(new VoiceAsks(), { list });
+const comingAfter = (asks, place) => asks.coming(place).map((next) => next.place);
+
+t("voice asks: a switch is answered out, then in; what changes nothing isn't answered at all", () => {
+  assert.deepEqual(comingAfter(asking('lounge'), null), ['lounge']);
+  assert.deepEqual(comingAfter(asking('den'), 'lounge'), [null, 'den']);
+  assert.deepEqual(comingAfter(asking('den', 'lounge'), 'lounge'), [null, 'den', null, 'lounge']);
+  assert.deepEqual(comingAfter(asking('lounge', null, 'lounge'), null), ['lounge', null, 'lounge']);
+  assert.deepEqual(comingAfter(asking('lounge'), 'lounge'), []);
+  assert.deepEqual(comingAfter(asking(null), null), []);
+});
+
+t("voice asks: a refused join takes only its own answers with it, also the way out of the channel it never left", () => {
+  const channels = new Map([['lounge', {}], ['den', {}]]); // (the attic was archived a moment ago)
+  // In Lounge: the attic, and straight back. It never left Lounge, so there's nothing more to come.
+  const back = asking('attic', 'lounge');
+  assert.equal(back.refused('lounge', 'no_channel', channels), 'attic');
+  assert.deepEqual([back.list, back.coming('lounge')], [['lounge'], []]);
+  // Out of voice: the attic, then the den. The den's answer is still to come.
+  const later = asking('attic', 'den');
+  assert.equal(later.refused(null, 'no_channel', channels), 'attic');
+  assert.deepEqual(comingAfter(later, null), ['den']);
+  // A join that was going to be silent can be refused too: it isn't the den's.
+  const silent = asking('attic', 'den');
+  assert.equal(silent.refused('attic', 'no_channel', channels), 'attic');
+  assert.deepEqual(comingAfter(silent, null), ['den']);
+  // One that's settled already.
+  assert.equal(asking('den').refused(null, 'no_channel', channels), null);
+  // Anything else that went wrong there: the first join with an answer to come, also when it's half way.
+  const half = asking('lounge', null, 'den', 'lounge');
+  assert.equal(half.refused('lounge', 'internal', channels), 'den');
+  assert.deepEqual(half.list, ['lounge', null, 'lounge']);
+  assert.equal(asking().refused(null, 'internal', channels), null);
+});
+
+t('voice asks: whatever is asked, archived and refused, in whatever order it is heard, nothing is waited for once all is answered', () => {
+  // The server's side is worker/hub.ts onVoiceJoin, setVoice and hub-admin.ts onChannelArchive.
+  let seed = 7;
+  const random = (n) => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    return Math.floor((seed / 2 ** 32) * n);
+  };
+  const names = ['lounge', 'den', 'attic'];
+  for (let run = 0; run < 20_000; run++) {
+    const [asks, channels, open] = [new VoiceAsks(), new Map(names.map((n) => [n, {}])), new Set(names)];
+    const [toServer, toUs] = [[], []];
+    let [place, told] = [null, null]; // where the server has us, and where it last told us
+    const move = (to) => {
+      if (to !== place) toUs.push({ place: (place = to) });
+    };
+    const server = () => {
+      const to = toServer.shift();
+      if (to === null) return move(null);
+      if (!open.has(to)) return toUs.push({ refused: to });
+      if (to === place) return;
+      move(null);
+      move(to);
+    };
+    const hear = () => {
+      const m = toUs.shift();
+      if (m.archived) channels.delete(m.archived);
+      else if (m.refused) {
+        const gone = asks.refused(told, 'no_channel', channels);
+        assert.ok(gone === null || !channels.has(gone), `run ${run}: ${gone} taken for the refused ${m.refused}`);
+      } else {
+        asks.heard(told, m.place);
+        told = m.place;
+      }
+    };
+    for (let i = 0; i < 12; i++) {
+      const what = random(9);
+      if (what < 3) {
+        const to = [...channels.keys(), null][random(channels.size + 1)];
+        asks.list.push(to);
+        toServer.push(to);
+      } else if (what === 3 && open.size > 1) {
+        const gone = [...open][random(open.size)];
+        open.delete(gone);
+        if (place === gone) move(null);
+        toUs.push({ archived: gone });
+      } else if (what < 7) toServer.length && server();
+      else if (toUs.length) hear();
+    }
+    while (toServer.length) server();
+    while (toUs.length) hear();
+    assert.equal(told, place, `run ${run}`);
+    assert.deepEqual(asks.coming(told), [], `run ${run}: still waiting`);
+  }
 });
 
 let failed = 0;
